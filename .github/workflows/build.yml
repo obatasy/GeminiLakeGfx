@@ -72,9 +72,14 @@ jobs:
           file build/Debug/GeminiLakeGfx.kext/Contents/MacOS/GeminiLakeGfx
           otool -hv build/Debug/GeminiLakeGfx.kext/Contents/MacOS/GeminiLakeGfx
 
+      - name: Stage kext (keep the .kext folder name inside the zip)
+        run: |
+          mkdir -p out
+          cp -R build/Debug/GeminiLakeGfx.kext out/
+
       - name: Upload Kext Artifact
         uses: actions/upload-artifact@v4
         with:
           name: GeminiLakeGfx-DEBUG
-          path: build/Debug/GeminiLakeGfx.kext
+          path: out/
           if-no-files-found: error
