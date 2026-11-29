@@ -40,6 +40,7 @@ jobs:
               deploymentTarget: "11.0"
               sources:
                 - path: GeminiLakeGfx/kern_glk.cpp
+                - path: Lilu/Lilu/Library/plugin_start.cpp
               info:
                 path: GeminiLakeGfx/Info.plist
               settings:
