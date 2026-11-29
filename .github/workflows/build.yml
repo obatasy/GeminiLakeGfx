@@ -18,29 +18,48 @@ jobs:
           repository: acidanthera/MacKernelSDK
           path: MacKernelSDK
 
-      - name: Checkout Lilu (for headers)
+      - name: Checkout Lilu
         uses: actions/checkout@v4
         with:
           repository: acidanthera/Lilu
           path: Lilu
 
-      - name: Build Kext
+      - name: Generate Xcode Project & Build Kext
         run: |
-          mkdir -p build/GeminiLakeGfx.kext/Contents/MacOS
-          cp GeminiLakeGfx/Info.plist build/GeminiLakeGfx.kext/Contents/Info.plist
-          clang++ -target x86_64-apple-macos11 -std=c++14 -mkernel -nostdinc -fno-builtin -fno-exceptions -fno-rtti \
-            -fcheck-new -fno-common -fasm-blocks -O2 \
-            -DDEBUG=1 -DPRODUCT_NAME=GeminiLakeGfx -DMODULE_VERSION=\"1.0.0\" \
-            -isystem MacKernelSDK/Headers \
-            -ILilu/Lilu \
-            -Xlinker -kext \
-            -nostdlib -lkmod -lkmodc++ -lcc_kext \
-            -Wl,-undefined,dynamic_lookup \
-            GeminiLakeGfx/kern_glk.cpp \
-            -o build/GeminiLakeGfx.kext/Contents/MacOS/GeminiLakeGfx
+          brew install xcodegen
+          cat << 'EOF' > project.yml
+          name: GeminiLakeGfx
+          options:
+            bundleIdPrefix: com.obatasy
+          targets:
+            GeminiLakeGfx:
+              type: kernel-extension
+              platform: macOS
+              deploymentTarget: "11.0"
+              sources:
+                - path: GeminiLakeGfx/kern_glk.cpp
+              info:
+                path: GeminiLakeGfx/Info.plist
+              settings:
+                base:
+                  ARCHS: x86_64
+                  ONLY_ACTIVE_ARCH: NO
+                  PRODUCT_NAME: GeminiLakeGfx
+                  MODULE_VERSION: 1.0.0
+                  INFOPLIST_FILE: GeminiLakeGfx/Info.plist
+                  KERNEL_EXTENSION_HEADER_SEARCH_PATHS: $(SRCROOT)/MacKernelSDK/Headers $(SRCROOT)/Lilu/Lilu
+                  OTHER_CPLUSPLUSFLAGS: -DDEBUG=1 -DPRODUCT_NAME=GeminiLakeGfx -DMODULE_VERSION=\"1.0.0\"
+                  OTHER_LDFLAGS: -L$(SRCROOT)/MacKernelSDK/Library/x86_64 -Wl,-undefined,dynamic_lookup
+                  CLANG_CXX_LANGUAGE_STANDARD: c++14
+                  GCC_ENABLE_CPP_EXCEPTIONS: NO
+                  GCC_ENABLE_CPP_RTTI: NO
+                  CODE_SIGN_IDENTITY: "-"
+          EOF
+          xcodegen generate
+          xcodebuild -project GeminiLakeGfx.xcodeproj -target GeminiLakeGfx -configuration Debug ARCHS=x86_64 build
 
       - name: Upload Kext Artifact
         uses: actions/upload-artifact@v4
         with:
           name: GeminiLakeGfx-DEBUG
-          path: build/GeminiLakeGfx.kext
+          path: build/Debug/GeminiLakeGfx.kext
