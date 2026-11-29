@@ -30,7 +30,7 @@ jobs:
           cp GeminiLakeGfx/Info.plist build/GeminiLakeGfx.kext/Contents/Info.plist
           clang++ -target x86_64-apple-macos11 -std=c++14 -mkernel -nostdinc -fno-builtin -fno-exceptions -fno-rtti \
             -fcheck-new -fno-common -fasm-blocks -O2 \
-            -DDEBUG=1 -DLILU_CUSTOM_KMOD_INIT=1 \
+            -DDEBUG=1 -DPRODUCT_NAME=GeminiLakeGfx -DMODULE_VERSION=\"1.0.0\" \
             -isystem MacKernelSDK/Headers \
             -ILilu/Lilu \
             -Xlinker -kext \
