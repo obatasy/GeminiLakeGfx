@@ -12,11 +12,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download Lilu SDK & MacKernelSDK
-        run: |
-          curl -L -s https://github.com -o Lilu.zip
-          unzip -q Lilu.zip -d LiluSDK
-          git clone --depth=1 https://github.com
+      - name: Checkout MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          path: MacKernelSDK
+
+      - name: Checkout Lilu (for headers)
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/Lilu
+          path: Lilu
 
       - name: Build Kext
         run: |
@@ -26,7 +32,7 @@ jobs:
             -fcheck-new -fno-common -fasm-blocks -O2 \
             -DDEBUG=1 -DLILU_CUSTOM_KMOD_INIT=1 \
             -isystem MacKernelSDK/Headers \
-            -ILiluSDK \
+            -ILilu/Lilu \
             -Xlinker -kext \
             -Wl,-undefined,dynamic_lookup \
             GeminiLakeGfx/kern_glk.cpp \
