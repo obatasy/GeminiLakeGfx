@@ -1,6 +1,18 @@
+#include <Headers/plugin_start.hpp>
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_util.hpp>
-#include <Headers/plugin_start.hpp>
+
+static const char *bootargOff[] {
+    "-glkoff"
+};
+
+static const char *bootargDebug[] {
+    "-glkdbg"
+};
+
+static const char *bootargBeta[] {
+    "-glkbeta"
+};
 
 static const char *pathSKLGraphics[] = {
     "/System/Library/Extensions/AppleIntelSKLGraphics.kext/Contents/MacOS/AppleIntelSKLGraphics"
@@ -20,16 +32,19 @@ static void processKext(void *user, KernelPatcher &patcher, size_t index, mach_v
 }
 
 PluginConfiguration ADDPR(config) {
-    "GeminiLakeGfx",
-    parseModuleVersion("1.0.0"),
+    xStringify(PRODUCT_NAME),
+    parseModuleVersion(xStringify(MODULE_VERSION)),
     LiluAPI::AllowNormal | LiluAPI::AllowInstallerRecovery,
-    nullptr, 0,
-    nullptr, 0,
-    nullptr, 0,
+    bootargOff,
+    arrsize(bootargOff),
+    bootargDebug,
+    arrsize(bootargDebug),
+    bootargBeta,
+    arrsize(bootargBeta),
     KernelVersion::Catalina,
     KernelVersion::Monterey,
     []() {
-        DBGLOG("GLKGfx", "Plugin GeminiLakeGfx dimuat oleh Lilu!");
+        DBGLOG("GLKGfx", "Plugin GeminiLakeGfx sukses dimuat oleh Lilu!");
         lilu.onKextLoadForce(kextList, arrsize(kextList), processKext);
     }
 };
