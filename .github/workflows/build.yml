@@ -33,7 +33,8 @@ jobs:
             bundleIdPrefix: com.obatasy
           targets:
             GeminiLakeGfx:
-              type: kernel-extension
+              type: bundle
+              productType: com.apple.product-type.kernel-extension
               platform: macOS
               deploymentTarget: "11.0"
               sources:
@@ -45,6 +46,7 @@ jobs:
                   ARCHS: x86_64
                   ONLY_ACTIVE_ARCH: NO
                   PRODUCT_NAME: GeminiLakeGfx
+                  WRAPPER_EXTENSION: kext
                   MODULE_VERSION: 1.0.0
                   INFOPLIST_FILE: GeminiLakeGfx/Info.plist
                   KERNEL_EXTENSION_HEADER_SEARCH_PATHS: $(SRCROOT)/MacKernelSDK/Headers $(SRCROOT)/Lilu/Lilu
