@@ -34,6 +34,7 @@ jobs:
             -isystem MacKernelSDK/Headers \
             -ILilu/Lilu \
             -Xlinker -kext \
+            -nostdlib -lkmod -lkmodc++ -lcc_kext \
             -Wl,-undefined,dynamic_lookup \
             GeminiLakeGfx/kern_glk.cpp \
             -o build/GeminiLakeGfx.kext/Contents/MacOS/GeminiLakeGfx
