@@ -28,6 +28,26 @@ jobs:
         run: |
           brew install xcodegen
           CLANG_INC=$(clang -print-resource-dir)/include
+
+          # kmod_info: wajib ada di setiap kext, OpenCore menolak kext tanpa ini
+          cat << 'KMODEOF' > GeminiLakeGfx/kmod_info.cpp
+          #include <mach/mach_types.h>
+          #include <mach/kmod.h>
+
+          extern "C" {
+          kern_return_t GeminiLakeGfx_kern_start(kmod_info_t *ki, void *data);
+          kern_return_t GeminiLakeGfx_kern_stop(kmod_info_t *ki, void *data);
+
+          __attribute__((visibility("default")))
+          kmod_info_t kmod_info = {
+              0, KMOD_INFO_VERSION, -1,
+              "com.obatasy.GeminiLakeGfx", "1.0.0",
+              -1, 0, 0, 0, 0,
+              GeminiLakeGfx_kern_start, GeminiLakeGfx_kern_stop
+          };
+          }
+          KMODEOF
+
           cat << EOF > project.yml
           name: GeminiLakeGfx
           options:
@@ -40,6 +60,7 @@ jobs:
               deploymentTarget: "11.0"
               sources:
                 - path: GeminiLakeGfx/kern_glk.cpp
+                - path: GeminiLakeGfx/kmod_info.cpp
                 - path: Lilu/Lilu/Library/plugin_start.cpp
               info:
                 path: GeminiLakeGfx/Info.plist
@@ -70,19 +91,35 @@ jobs:
 
       - name: Verify kext structure
         run: |
+          BIN=build/Debug/GeminiLakeGfx.kext/Contents/MacOS/GeminiLakeGfx
+          PLIST=build/Debug/GeminiLakeGfx.kext/Contents/Info.plist
           find build/Debug/GeminiLakeGfx.kext -type f
-          test -s build/Debug/GeminiLakeGfx.kext/Contents/Info.plist
-          test -s build/Debug/GeminiLakeGfx.kext/Contents/MacOS/GeminiLakeGfx
-          file build/Debug/GeminiLakeGfx.kext/Contents/MacOS/GeminiLakeGfx
-          otool -hv build/Debug/GeminiLakeGfx.kext/Contents/MacOS/GeminiLakeGfx
-          otool -hv build/Debug/GeminiLakeGfx.kext/Contents/MacOS/GeminiLakeGfx | grep -q KEXTBUNDLE \
+          test -s "$PLIST"
+          test -s "$BIN"
+          file "$BIN"
+          otool -hv "$BIN"
+          otool -hv "$BIN" | grep -q KEXTBUNDLE \
             || echo "::warning::Binary is NOT a kext bundle (OpenCore will reject it)"
           echo "---- Info.plist in built kext ----"
-          plutil -p build/Debug/GeminiLakeGfx.kext/Contents/Info.plist
-          plutil -p build/Debug/GeminiLakeGfx.kext/Contents/Info.plist | grep -q OSBundleLibraries \
+          plutil -p "$PLIST"
+          plutil -p "$PLIST" | grep -q OSBundleLibraries \
             || echo "::warning::Info.plist has no OSBundleLibraries (Lilu dependency missing)"
-          plutil -p build/Debug/GeminiLakeGfx.kext/Contents/Info.plist | grep -q as.vit9696.Lilu \
+          plutil -p "$PLIST" | grep -q as.vit9696.Lilu \
             || echo "::warning::Info.plist does not list as.vit9696.Lilu"
+          plutil -p "$PLIST" | grep -q com.apple.kpi.dsep \
+            || echo "::warning::Info.plist missing com.apple.kpi.dsep"
+          plutil -p "$PLIST" | grep -q com.apple.kpi.unsupported \
+            || echo "::warning::Info.plist missing com.apple.kpi.unsupported"
+          echo "---- exported symbols (kmod_info / start / stop) ----"
+          nm -g "$BIN" | grep -E "kmod_info|kern_start|kern_stop" || true
+          nm -g "$BIN" | grep -q "_kmod_info" \
+            || { echo "::error::_kmod_info missing, OpenCore will reject this kext"; exit 1; }
+          echo "---- undefined symbols ----"
+          nm -u "$BIN"
+          if nm -u "$BIN" | grep -q "GeminiLakeGfx_"; then
+            echo "::error::Plugin's own symbols are unresolved (check plugin_start.cpp / kmod_info.cpp)"
+            exit 1
+          fi
 
       - name: Stage kext (keep the .kext folder name inside the zip)
         run: |
