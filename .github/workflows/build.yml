@@ -40,7 +40,7 @@ jobs:
 
           __attribute__((visibility("default")))
           kmod_info_t kmod_info = {
-              0, KMOD_INFO_VERSION, -1,
+              0, KMOD_INFO_VERSION, static_cast<uint32_t>(-1),
               "com.obatasy.GeminiLakeGfx", "1.0.0",
               -1, 0, 0, 0, 0,
               GeminiLakeGfx_kern_start, GeminiLakeGfx_kern_stop
