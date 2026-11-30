@@ -1,6 +1,8 @@
 // kern_glk.cpp
 // GeminiLakeGfx - Lilu plugin for Intel UHD 600 (Gemini Lake) on macOS Monterey
-// Hooks AppleIntelSKLGraphics to observe init/start paths (Tahap B)
+// Tahap B: observe init/start paths (CSInit, GuCInit, RingInit)
+// Tahap C: cut the GuC firmware load chain (IGGuC::loadBinary) on demand
+//          -> prevents "Hash data from ME never returned ... retry #50" reboot
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -27,6 +29,7 @@ private:
     static mach_vm_address_t orgCSInit;
     static mach_vm_address_t orgGuCInit;
     static mach_vm_address_t orgRingInit;
+    static mach_vm_address_t orgGuCLoadBin;
 
     // Generic wrappers: teruskan hingga 6 argumen (System V AMD64: RDI, RSI, RDX, RCX, R8, R9)
     // Kembalikan uint64_t untuk preserve register RAX apa adanya.
@@ -37,6 +40,11 @@ private:
                                 uint64_t a5, uint64_t a6);
     static uint64_t wrapRingInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6);
+    // Tahap C: titik masuk rantai load firmware GuC/HuC.
+    // Kalau -glknofw aktif, wrapper mengembalikan 0 (false) TANPA memanggil original,
+    // sehingga loop handshake ME (retry #50) tidak pernah dijalankan.
+    static uint64_t wrapGuCLoadBin(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                   uint64_t a5, uint64_t a6);
 
     // Helper logging
     static void logHook(const char *name, uint64_t thisPtr, mach_vm_address_t tramp);
@@ -45,9 +53,13 @@ private:
 
 // Static member definitions
 GLKGfx *GLKGfx::callback = nullptr;
-mach_vm_address_t GLKGfx::orgCSInit   = 0;
-mach_vm_address_t GLKGfx::orgGuCInit  = 0;
-mach_vm_address_t GLKGfx::orgRingInit = 0;
+mach_vm_address_t GLKGfx::orgCSInit     = 0;
+mach_vm_address_t GLKGfx::orgGuCInit    = 0;
+mach_vm_address_t GLKGfx::orgRingInit   = 0;
+mach_vm_address_t GLKGfx::orgGuCLoadBin = 0;
+
+// Tahap C: dibaca sekali saat init() dari boot-arg -glknofw
+static bool glkSkipFirmware = false;
 
 // ============================================================
 // TABEL SIMBOL TARGET — Diverifikasi dari binary
@@ -78,11 +90,25 @@ mach_vm_address_t GLKGfx::orgRingInit = 0;
 //
 // CATATAN: Semua fungsi pakai calling convention System V AMD64 (RDI, RSI, RDX, RCX, R8, R9).
 //          Wrapper generik uint64_t(6 args) aman untuk preserve RAX tanpa mengubah perilaku.
+//
+// 4. IGGuC::loadBinary
+//    Mangled: _ZN5IGGuC10loadBinaryEb
+//    Address: 0x1FF0
+//    Args:    2 (this, bool reload)
+//    Return:  bool (AL) — TERKONFIRMASI: satu-satunya `ret` di 0x2DAC mengembalikan EBX;
+//              semua jalur gagal menulis `xor ebx, ebx` (0x2B84, 0x2B99, 0x2CC0, 0x2D31)
+//    Status:  FOUND — simbol persis cocok
+//    Peran:   fungsi ini yang mencetak "Begin Gfx firmware load process" (xref 0x2572),
+//              memanggil writeRegAndPoll ke register 0x941C/0xC0F8, lalu loop retry
+//              (r13d = 0x32 = 50) dan mencetak "Hash data from ME never returned, ... retry #N".
+//              IGGuC::loadFirmware @0x1F8A TAIL-CALL (`jmp 0x1ff0`) ke sini, jadi hook ini
+//              menangkap semua jalur load firmware.
 // ============================================================
 
-static const char * const kSymCSInit   = "__ZN32IGHardwareRenderCommandStreamer54initEP22IOGraphicsAccelerator2P10IOWorkLoopP12IGScheduler5"; // FOUND
-static const char * const kSymGuCInit  = "__ZN5IGGuC15initWithOptionsEP22IOGraphicsAccelerator2";                                    // FOUND
-static const char * const kSymRingInit = "__ZN24IGHardwareRingBufferMain4initEP17IGHardwareContext";                                 // FOUND
+static const char * const kSymCSInit     = "__ZN32IGHardwareRenderCommandStreamer54initEP22IOGraphicsAccelerator2P10IOWorkLoopP12IGScheduler5"; // FOUND
+static const char * const kSymGuCInit    = "__ZN5IGGuC15initWithOptionsEP22IOGraphicsAccelerator2";                                    // FOUND
+static const char * const kSymRingInit   = "__ZN24IGHardwareRingBufferMain4initEP17IGHardwareContext";                                 // FOUND
+static const char * const kSymGuCLoadBin = "__ZN5IGGuC10loadBinaryEb";                                                                 // FOUND
 
 // KextInfo untuk AppleIntelSKLGraphics (file-scope, pola WhateverGreen — ASUMSI)
 static const char *pathSKL = "/System/Library/Extensions/AppleIntelSKLGraphics.kext/Contents/MacOS/AppleIntelSKLGraphics";
@@ -92,6 +118,12 @@ static KernelPatcher::KextInfo kextSKL {
 
 void GLKGfx::init() {
     callback = this;
+
+    // Tahap C: baca boot-arg sekali. Tanpa -glknofw, perilaku tetap Tahap B (pass-through).
+    glkSkipFirmware = checkKernelArgument("-glknofw");
+    SYSLOG("init", "GLKGfx: -glknofw %s (skip GuC/HuC firmware load %s)",
+           glkSkipFirmware ? "present" : "absent",
+           glkSkipFirmware ? "ENABLED" : "disabled");
 
     // Daftarkan callback load — panic kalau gagal (plugin tidak bisa lanjut)
     lilu.onKextLoadForce(&kextSKL, 1,
@@ -122,9 +154,10 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
 
     // Route requests: simbol -> wrapper + trampoline storage
     KernelPatcher::RouteRequest requests[] = {
-        { kSymCSInit,   reinterpret_cast<mach_vm_address_t>(wrapCSInit),   orgCSInit   },
-        { kSymGuCInit,  reinterpret_cast<mach_vm_address_t>(wrapGuCInit),  orgGuCInit  },
-        { kSymRingInit, reinterpret_cast<mach_vm_address_t>(wrapRingInit), orgRingInit },
+        { kSymCSInit,     reinterpret_cast<mach_vm_address_t>(wrapCSInit),     orgCSInit     },
+        { kSymGuCInit,    reinterpret_cast<mach_vm_address_t>(wrapGuCInit),    orgGuCInit    },
+        { kSymRingInit,   reinterpret_cast<mach_vm_address_t>(wrapRingInit),   orgRingInit   },
+        { kSymGuCLoadBin, reinterpret_cast<mach_vm_address_t>(wrapGuCLoadBin), orgGuCLoadBin },
     };
 
     // routeMultipleLong = long jump (safe untuk kernel text)
@@ -135,13 +168,14 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
         patcher.clearError();
 
         // Log missing symbols individually — cek langsung trampoline
-        if (!orgCSInit)   SYSLOG("init", "GLKGfx: symbol not found: %s", kSymCSInit);
-        if (!orgGuCInit)  SYSLOG("init", "GLKGfx: symbol not found: %s", kSymGuCInit);
-        if (!orgRingInit) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymRingInit);
+        if (!orgCSInit)     SYSLOG("init", "GLKGfx: symbol not found: %s", kSymCSInit);
+        if (!orgGuCInit)    SYSLOG("init", "GLKGfx: symbol not found: %s", kSymGuCInit);
+        if (!orgRingInit)   SYSLOG("init", "GLKGfx: symbol not found: %s", kSymRingInit);
+        if (!orgGuCLoadBin) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymGuCLoadBin);
         return false;
     }
 
-    SYSLOG("init", "GLKGfx: hooked 3 symbols (CSInit, GuCInit, RingInit)");
+    SYSLOG("init", "GLKGfx: hooked 4 symbols (CSInit, GuCInit, RingInit, GuCLoadBin)");
     return true;
 }
 
@@ -150,6 +184,7 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
 // Calling convention: System V AMD64 (RDI, RSI, RDX, RCX, R8, R9)
 // Return: RAX passed through unchanged
 // Tahap B: HANYA LOG, tidak modifikasi argumen/return
+// Tahap C: wrapGuCLoadBin bisa memotong rantai load firmware
 // ============================================================
 uint64_t GLKGfx::wrapCSInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                             uint64_t a5, uint64_t a6) {
@@ -178,6 +213,28 @@ uint64_t GLKGfx::wrapRingInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
     Fn orig = reinterpret_cast<Fn>(orgRingInit);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
     logRet("RingInit", a1, ret);
+    return ret;
+}
+
+// Tahap C: IGGuC::loadBinary(bool reload)
+// -glknofw  -> return 0 (false) tanpa memanggil original.
+// Efek: "Begin Gfx firmware load process" / handshake ME / retry #50 tidak pernah jalan,
+//       dan caller menerima status gagal firmware seperti halnya firmware tidak tersedia.
+// Tanpa -glknofw -> pass-through penuh (perilaku Tahap B).
+uint64_t GLKGfx::wrapGuCLoadBin(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                uint64_t a5, uint64_t a6) {
+    logHook("GuCLoadBin", a1, orgGuCLoadBin);
+
+    if (glkSkipFirmware) {
+        SYSLOG("hook", "GLKGfx: GuCLoadBin DILEWATI this=0x%llx reload=0x%llx -> return 0",
+               a1, a2);
+        return 0;
+    }
+
+    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    Fn orig = reinterpret_cast<Fn>(orgGuCLoadBin);
+    uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+    logRet("GuCLoadBin", a1, ret);
     return ret;
 }
 
