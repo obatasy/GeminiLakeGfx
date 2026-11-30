@@ -88,6 +88,15 @@ jobs:
           cp GeminiLakeGfx/Info.plist /tmp/Info.plist.orig
           xcodegen generate
           cp /tmp/Info.plist.orig GeminiLakeGfx/Info.plist
+
+          # pastikan dependensi KPI lengkap, walau Info.plist di repo belum diperbarui
+          PB=/usr/libexec/PlistBuddy
+          for k in com.apple.kpi.dsep com.apple.kpi.unsupported; do
+            $PB -c "Print :OSBundleLibraries:$k" GeminiLakeGfx/Info.plist >/dev/null 2>&1 \
+              || $PB -c "Add :OSBundleLibraries:$k string 12.0.0" GeminiLakeGfx/Info.plist
+          done
+          $PB -c "Print :OSBundleLibraries" GeminiLakeGfx/Info.plist
+
           xcodebuild -project GeminiLakeGfx.xcodeproj -target GeminiLakeGfx -configuration Debug ARCHS=x86_64 build
 
       - name: Verify kext structure
