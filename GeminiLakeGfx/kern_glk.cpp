@@ -6,6 +6,11 @@
 // Tahap D: (a) null-guard IGHardwareCommandStreamer5::getLastContextRunTimeNS
 //              -> fixes sleep/wake-throttling panic verifyThrottling -> NULL this
 //          (b) optional MMIO tracer for ring/forcewake, active with -glktrace
+// Tahap E: (a) rate-limited hook logging (boot 12/01: console flooded by
+//              thousands of HOOK/RET ForceWakeMT, trace hidden)
+//          (b) forcewake args logged + register probe on failure
+//          (c) -glkfwok: force enable-path result to true so the caller's
+//              infinite retry loop breaks and the next barrier becomes visible
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -88,11 +93,33 @@ mach_vm_address_t GLKGfx::orgLastCtxRunTime = 0;
 // Tahap D: dibaca sekali saat init() dari boot-arg -glktrace
 static bool glkTrace = false;
 
+// Tahap E: dibaca sekali saat init() dari boot-arg -glkfwok
+//   FAKTA (boot 2026-12-01, log layar): SafeForceWakeMultithreaded dipanggil
+//   berulang oleh pemanggilnya dan SELALU mengembalikan 0 (false), sehingga
+//   pemanggil berputar tanpa henti. -glkfwok memaksa jalur enable dianggap
+//   sukses supaya loop berhenti dan barrier berikutnya (enable ring) terlihat.
+static bool glkForceWakeOk = false;
+
 // Batas baris supaya console tidak banjir dan info terakhir tetap kelihatan
-static constexpr uint32_t kTraceWriteCap = 400;
-static constexpr uint32_t kTraceReadCap  = 600;
+static constexpr uint32_t kTraceWriteCap = 320;
+static constexpr uint32_t kTraceReadCap  = 480;
 static uint32_t traceWriteCount = 0;
 static uint32_t traceReadCount  = 0;
+
+// Tahap E: dedupe per register. Tanpa ini, poll forcewake/ring menghabiskan
+// kuota baris saat init sehingga trace justru kosong tepat di titik macet.
+struct TraceSlot { uint64_t reg; uint64_t lastW; uint64_t lastR; uint32_t hasW; uint32_t hasR; };
+static TraceSlot traceSlots[48];
+static uint32_t  traceSlotCount = 0;
+
+static TraceSlot *traceSlotFor(uint64_t reg) {
+    for (uint32_t i = 0; i < traceSlotCount; ++i)
+        if (traceSlots[i].reg == reg) return &traceSlots[i];
+    if (traceSlotCount >= arrsize(traceSlots)) return nullptr;
+    TraceSlot *s = &traceSlots[traceSlotCount++];
+    s->reg = reg; s->lastW = 0; s->lastR = 0; s->hasW = 0; s->hasR = 0;
+    return s;
+}
 
 // Rentang register yang relevan untuk init ring:
 //   0x2000-0x20FF : blok register render command streamer (RING_*)
@@ -100,6 +127,15 @@ static uint32_t traceReadCount  = 0;
 static inline bool glkInterestingReg(uint64_t off) {
     return (off >= 0x2000 && off < 0x2100) || (off >= 0xA000 && off < 0xA300);
 }
+
+// Tahap E: penghitung panggilan hook, supaya log tidak membanjiri console
+static uint32_t hookCallCount = 0;
+static inline bool hookLogWanted(uint32_t n) { return n <= 4 || (n % 2000) == 0; }
+
+// Tahap E: probe register forcewake sekali saat gagal, tanpa rekursi
+static bool     fwProbeBusy = false;
+static uint32_t fwFailCount = 0;
+static uint32_t fwOkOverrideCount = 0;
 
 // Tahap C: dibaca sekali saat init() dari boot-arg -glknofw
 static bool glkSkipFirmware = false;
@@ -161,8 +197,11 @@ static const char * const kSymForceWakeMT  = "__ZN16IntelAccelerator26SafeForceW
 
 // Tahap D — null-guard. Diverifikasi dari strtab DAN dari backtrace panic:
 // panic 2026-12-01 07:47, RIP = kext_base + 0x22970 (fungsi + 0x4), CR2 = 0x70, RDI = 0
-//   IGScheduler5::verifyThrottling + 0xd4  ->  rdi = [r15+0xca0] (tabel streamer per engine)
-//   -> entry NULL untuk engine yang tidak ada di Gemini Lake
+//   IGScheduler5::verifyThrottling + 0xd4  ->  rdi = [scheduler+0xca0]
+// Disassembly 0x201cb: `mov rdi,[r15+0xca0]` dibaca SEKALI per iterasi dan TIDAK
+// diindeks rbx (rbx hanya masuk ke esi sebagai index engine 0..3). Jadi +0xca0
+// adalah SATU pointer command streamer, dan nilainya NULL saat interrupt
+// context-switch dilayani -> scheduler menerima interrupt sebelum streamer ter-bind.
 static const char * const kSymLastCtxRunTime = "__ZNK26IGHardwareCommandStreamer523getLastContextRunTimeNSEh"; // FOUND
 
 // KextInfo untuk AppleIntelSKLGraphics (file-scope, pola WhateverGreen — ASUMSI)
@@ -185,6 +224,12 @@ void GLKGfx::init() {
     SYSLOG("init", "GLKGfx: -glktrace %s (MMIO ring/forcewake tracing %s)",
            glkTrace ? "present" : "absent",
            glkTrace ? "ENABLED" : "disabled");
+
+    // Tahap E: paksa hasil jalur enable forcewake = sukses
+    glkForceWakeOk = checkKernelArgument("-glkfwok");
+    SYSLOG("init", "GLKGfx: -glkfwok %s (forcewake enable dipaksa sukses: %s)",
+           glkForceWakeOk ? "present" : "absent",
+           glkForceWakeOk ? "ENABLED" : "disabled");
 
     // Daftarkan callback load — panic kalau gagal (plugin tidak bisa lanjut)
     lilu.onKextLoadForce(&kextSKL, 1,
@@ -317,9 +362,13 @@ uint64_t GLKGfx::wrapSafeWrite32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgSafeWrite32);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
-    if (glkTrace && traceWriteCount < kTraceWriteCap && glkInterestingReg(a2)) {
-        ++traceWriteCount;
-        SYSLOG("trace", "W32 reg=0x%llx val=0x%llx (#%u)", a2, a3, traceWriteCount);
+    if (glkTrace && glkInterestingReg(a2) && traceWriteCount < kTraceWriteCap) {
+        TraceSlot *s = traceSlotFor(a2);
+        if (s && (!s->hasW || s->lastW != a3)) {
+            s->hasW = 1; s->lastW = a3;
+            ++traceWriteCount;
+            SYSLOG("trace", "W32 reg=0x%llx val=0x%llx (#%u)", a2, a3, traceWriteCount);
+        }
     }
     return ret;
 }
@@ -329,26 +378,73 @@ uint64_t GLKGfx::wrapSafeRead32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgSafeRead32);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
-    if (glkTrace && traceReadCount < kTraceReadCap && glkInterestingReg(a2)) {
-        ++traceReadCount;
-        SYSLOG("trace", "R32 reg=0x%llx val=0x%llx (#%u)", a2, ret, traceReadCount);
+    if (glkTrace && glkInterestingReg(a2) && traceReadCount < kTraceReadCap) {
+        TraceSlot *s = traceSlotFor(a2);
+        if (s && (!s->hasR || s->lastR != ret)) {
+            s->hasR = 1; s->lastR = ret;
+            ++traceReadCount;
+            SYSLOG("trace", "R32 reg=0x%llx -> 0x%llx (#%u)", a2, ret, traceReadCount);
+        }
     }
     return ret;
 }
 
+// Tahap E: forcewake.
+//   a1 = this, a2 = enable(bool), a3 = domain/mask, a4 = mask kedua (Ebjj).
+//   Kalau gagal, probe register forcewake lewat trampoline (bukan lewat hook,
+//   supaya tidak rekursi) lalu catat nilainya. Dengan -glkfwok, jalur enable
+//   dilaporkan sukses agar loop pemanggil berhenti.
 uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6) {
-    logHook("ForceWakeMT", a1, orgForceWakeMT);
+    ++hookCallCount;
+    bool wantLog = hookLogWanted(hookCallCount);
+
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgForceWakeMT);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
-    logRet("ForceWakeMT", a1, ret);
+
+    if (wantLog)
+        SYSLOG("hook", "GLKGfx: ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx -> %llu",
+               hookCallCount, a1, a2, a3, a4, ret);
+
+    // Probe hanya saat gagal pada jalur enable, sekali di awal + sesekali
+    if (!ret && a2 && !fwProbeBusy && (glkTrace || glkForceWakeOk)) {
+        ++fwFailCount;
+        if (fwFailCount <= 2 || (fwFailCount % 500) == 0) {
+            fwProbeBusy = true;
+            Fn rd = reinterpret_cast<Fn>(orgSafeRead32);
+            if (rd) {
+                // Gen9/Gen9-LP: FORCEWAKE di 0xA188, ACK di 0xA18C,
+                // FORCEWAKE/ACK media di 0xA270/0xA274, blitter 0xA278/0xA27C
+                static const uint32_t regs[] = { 0xA180, 0xA188, 0xA18C, 0xA190,
+                                                 0xA270, 0xA274, 0xA278, 0xA27C };
+                SYSLOG("fwake", "GLKGfx: forcewake FAIL #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx",
+                       fwFailCount, a1, a2, a3, a4);
+                for (size_t i = 0; i < arrsize(regs); ++i) {
+                    uint64_t v = rd(a1, regs[i], 0, 0, 0, 0);
+                    SYSLOG("fwake", "GLKGfx:   reg[0x%x] = 0x%llx", regs[i], v);
+                }
+            }
+            fwProbeBusy = false;
+        }
+    }
+
+    // Tahap E: hanya jalur enable yang dipaksa sukses; jalur disable dibiarkan
+    if (glkForceWakeOk && a2 && !ret) {
+        if (fwOkOverrideCount < 4 || (fwOkOverrideCount % 2000) == 0)
+            SYSLOG("fwake", "GLKGfx: override forcewake false -> true (#%u)",
+                   fwOkOverrideCount + 1);
+        ++fwOkOverrideCount;
+        return 1;
+    }
+
     return ret;
 }
 
 // Tahap D: guard NULL.
-// Backtrace panic: verifyThrottling -> getLastContextRunTimeNS dengan this == NULL,
-// karena tabel streamer [sched+0xca0] berisi NULL untuk engine yang tidak ada di GLK.
+// Backtrace panic: verifyThrottling -> getLastContextRunTimeNS dengan this == NULL.
+// [scheduler+0xca0] adalah SATU pointer command streamer (tidak diindeks per engine),
+// jadi arti sebenarnya: scheduler menerima interrupt sebelum streamer ter-bind.
 // Fungsi asli sudah mengembalikan 0 kalau pointer internalnya NULL, jadi mengembalikan 0
 // untuk this==NULL adalah perilaku yang identik dengan jalur "tidak ada data".
 static uint32_t nullGuardHits = 0;
@@ -367,12 +463,20 @@ uint64_t GLKGfx::wrapLastCtxRunTime(uint64_t a1, uint64_t a2, uint64_t a3, uint6
     return orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
 }
 
+// Tahap E: rate-limited. Sebelumnya logHook/logRet tanpa batas → boot 12/01
+// membanjiri console dengan ribuan pasangan HOOK/RET ForceWakeMT sehingga
+// trace MMIO justru tidak terlihat sama sekali.
 void GLKGfx::logHook(const char *name, uint64_t thisPtr, mach_vm_address_t tramp) {
-    SYSLOG("hook", "GLKGfx: HOOK %s this=0x%llx tramp=0x%llx", name, thisPtr, tramp);
+    ++hookCallCount;
+    if (hookLogWanted(hookCallCount))
+        SYSLOG("hook", "GLKGfx: HOOK %s this=0x%llx tramp=0x%llx (#%u)",
+               name, thisPtr, tramp, hookCallCount);
 }
 
 void GLKGfx::logRet(const char *name, uint64_t thisPtr, uint64_t retVal) {
-    SYSLOG("hook", "GLKGfx: RET  %s this=0x%llx ret=0x%llx", name, thisPtr, retVal);
+    if (hookLogWanted(hookCallCount))
+        SYSLOG("hook", "GLKGfx: RET  %s this=0x%llx ret=0x%llx (#%u)",
+               name, thisPtr, retVal, hookCallCount);
 }
 
 // ============================================================
