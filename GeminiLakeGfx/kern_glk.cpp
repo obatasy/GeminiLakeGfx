@@ -8,9 +8,13 @@
 //          (b) optional MMIO tracer for ring/forcewake, active with -glktrace
 // Tahap E: (a) rate-limited hook logging (boot 12/01: console flooded by
 //              thousands of HOOK/RET ForceWakeMT, trace hidden)
-//          (b) forcewake args logged + register probe on failure
-//          (c) -glkfwok: force enable-path result to true so the caller's
-//              infinite retry loop breaks and the next barrier becomes visible
+//          (b) forcewake args logged
+// Tahap F: (a) -glkfwok DIHAPUS: premisnya gugur (pemanggil tidak memeriksa
+//              nilai balik; fungsi keluar dengan pointer MMIO di RAX, bukan bool)
+//          (b) bisect: hook IGHardwareCommandStreamer5::init (0x21522) + enam
+//              callee-nya, dengan penghitung per-fungsi. Fungsi yang mencetak
+//              ENTER tanpa LEAVE adalah tempat console mati.
+//          (c) probe ACK forcewake dipindah ke boot-arg terpisah -glkfwprobe
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -46,6 +50,32 @@ private:
 
     // Tahap D: null-guard streamer yang tidak ada di GLK (dari backtrace panic 07:47)
     static mach_vm_address_t orgLastCtxRunTime;
+
+    // Tahap F: bisect. CSInit memanggil IGHardwareCommandStreamer5::init (0x21522),
+    // lalu init itu memanggil enam fungsi berikut secara berurutan. Fungsi yang
+    // mencetak ENTER tetapi tidak pernah mencetak LEAVE = tempat console mati.
+    static mach_vm_address_t orgCSBaseInit;
+    static mach_vm_address_t orgHwStatusPage;
+    static mach_vm_address_t orgSharedBufVA;
+    static mach_vm_address_t orgSpinLock;
+    static mach_vm_address_t orgStatsTracker;
+    static mach_vm_address_t orgIrqBridge;
+    static mach_vm_address_t orgPeriodicTimer;
+
+    static uint64_t wrapCSBaseInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                   uint64_t a5, uint64_t a6);
+    static uint64_t wrapHwStatusPage(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                     uint64_t a5, uint64_t a6);
+    static uint64_t wrapSharedBufVA(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                    uint64_t a5, uint64_t a6);
+    static uint64_t wrapSpinLock(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                 uint64_t a5, uint64_t a6);
+    static uint64_t wrapStatsTracker(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                     uint64_t a5, uint64_t a6);
+    static uint64_t wrapIrqBridge(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                  uint64_t a5, uint64_t a6);
+    static uint64_t wrapPeriodicTimer(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                      uint64_t a5, uint64_t a6);
 
     // Generic wrappers: teruskan hingga 6 argumen (System V AMD64: RDI, RSI, RDX, RCX, R8, R9)
     // Kembalikan uint64_t untuk preserve register RAX apa adanya.
@@ -89,16 +119,25 @@ mach_vm_address_t GLKGfx::orgSafeWrite32 = 0;
 mach_vm_address_t GLKGfx::orgSafeRead32  = 0;
 mach_vm_address_t GLKGfx::orgForceWakeMT = 0;
 mach_vm_address_t GLKGfx::orgLastCtxRunTime = 0;
+mach_vm_address_t GLKGfx::orgCSBaseInit = 0;
+mach_vm_address_t GLKGfx::orgHwStatusPage = 0;
+mach_vm_address_t GLKGfx::orgSharedBufVA = 0;
+mach_vm_address_t GLKGfx::orgSpinLock = 0;
+mach_vm_address_t GLKGfx::orgStatsTracker = 0;
+mach_vm_address_t GLKGfx::orgIrqBridge = 0;
+mach_vm_address_t GLKGfx::orgPeriodicTimer = 0;
 
 // Tahap D: dibaca sekali saat init() dari boot-arg -glktrace
 static bool glkTrace = false;
 
-// Tahap E: dibaca sekali saat init() dari boot-arg -glkfwok
-//   FAKTA (boot 2026-12-01, log layar): SafeForceWakeMultithreaded dipanggil
-//   berulang oleh pemanggilnya dan SELALU mengembalikan 0 (false), sehingga
-//   pemanggil berputar tanpa henti. -glkfwok memaksa jalur enable dianggap
-//   sukses supaya loop berhenti dan barrier berikutnya (enable ring) terlihat.
-static bool glkForceWakeOk = false;
+// Tahap F: probe ACK forcewake dipisah ke boot-arg sendiri (-glkfwprobe),
+// supaya bisa dinyalakan/dimatikan tanpa mengubah trace MMIO.
+static bool glkFwProbe = false;
+
+// Tahap F: -glkfwok DIHAPUS.
+//   Boot 2026-12-01 membuktikan premisnya salah: pemanggil
+//   SafeForceWakeMultithreaded tidak memeriksa nilai balik, dan fungsi itu keluar
+//   dengan pointer MMIO di RAX (bukan bool). Memaksa "sukses" tidak mengubah apa pun.
 
 // Batas baris supaya console tidak banjir dan info terakhir tetap kelihatan
 static constexpr uint32_t kTraceWriteCap = 320;
@@ -135,7 +174,6 @@ static inline bool hookLogWanted(uint32_t n) { return n <= 4 || (n % 2000) == 0;
 // Tahap E: probe register forcewake sekali saat gagal, tanpa rekursi
 static bool     fwProbeBusy = false;
 static uint32_t fwFailCount = 0;
-static uint32_t fwOkOverrideCount = 0;
 
 // Tahap C: dibaca sekali saat init() dari boot-arg -glknofw
 static bool glkSkipFirmware = false;
@@ -204,6 +242,25 @@ static const char * const kSymForceWakeMT  = "__ZN16IntelAccelerator26SafeForceW
 // context-switch dilayani -> scheduler menerima interrupt sebelum streamer ter-bind.
 static const char * const kSymLastCtxRunTime = "__ZNK26IGHardwareCommandStreamer523getLastContextRunTimeNSEh"; // FOUND
 
+// Tahap F — bisect di dalam IGHardwareCommandStreamer5::init (0x21522).
+// Nama & alamat diverifikasi persis dari LC_SYMTAB (5109 entri), dan target rel32
+// tiap call diverifikasi satu per satu:
+//   CSInit 0x21482 -> 0x21522  IGHardwareCommandStreamer5::init(accel, workloop, sched, type)
+//   0x215b1 -> 0xe318   IntelAccelerator::getGlobalHardwareStatusPage(IGHwCsType)
+//   0x215b9 -> 0x87a44  IGSharedMappedBuffer::getVirtualAddress()
+//   0x215d1 -> 0x7cdda  IGSpinLock::withOptions(u32, u32)
+//   0x216ed -> 0x80bcc  IGHwCsStatsTracker::withAccelerator(IOGraphicsAccelerator2*)
+//   0x21710 -> 0x318ee  IGInterruptBridge::requestEnableCallback(OSObject*, fn)
+//   0x21720 -> 0x3e3a6  IGScheduler::enablePeriodicEventTimerInterrupt(source)
+// Tujuan: cari yang tidak pernah kembali (LEAVE tidak tercetak).
+static const char * const kSymCSBaseInit    = "__ZN26IGHardwareCommandStreamer54initEP22IOGraphicsAccelerator2P10IOWorkLoopP12IGScheduler510IGHwCsType";
+static const char * const kSymHwStatusPage  = "__ZN16IntelAccelerator27getGlobalHardwareStatusPageE10IGHwCsType";
+static const char * const kSymSharedBufVA   = "__ZNK20IGSharedMappedBuffer17getVirtualAddressEv";
+static const char * const kSymSpinLock      = "__ZN10IGSpinLock11withOptionsEjj";
+static const char * const kSymStatsTracker  = "__ZN18IGHwCsStatsTracker15withAcceleratorEP22IOGraphicsAccelerator2";
+static const char * const kSymIrqBridge     = "__ZN17IGInterruptBridge21requestEnableCallbackEP8OSObjectPFvS1_zE";
+static const char * const kSymPeriodicTimer = "__ZN11IGScheduler33enablePeriodicEventTimerInterruptEP22IOInterruptEventSource";
+
 // KextInfo untuk AppleIntelSKLGraphics (file-scope, pola WhateverGreen — ASUMSI)
 static const char *pathSKL = "/System/Library/Extensions/AppleIntelSKLGraphics.kext/Contents/MacOS/AppleIntelSKLGraphics";
 static KernelPatcher::KextInfo kextSKL {
@@ -225,11 +282,13 @@ void GLKGfx::init() {
            glkTrace ? "present" : "absent",
            glkTrace ? "ENABLED" : "disabled");
 
-    // Tahap E: paksa hasil jalur enable forcewake = sukses
-    glkForceWakeOk = checkKernelArgument("-glkfwok");
-    SYSLOG("init", "GLKGfx: -glkfwok %s (forcewake enable dipaksa sukses: %s)",
-           glkForceWakeOk ? "present" : "absent",
-           glkForceWakeOk ? "ENABLED" : "disabled");
+    // Tahap F: -glkfwok sudah dihapus (premisnya gugur, lihat catatan di atas)
+
+    // Tahap F: probe ACK forcewake, opt-in terpisah
+    glkFwProbe = checkKernelArgument("-glkfwprobe");
+    SYSLOG("init", "GLKGfx: -glkfwprobe %s (ACK probe %s)",
+           glkFwProbe ? "present" : "absent",
+           glkFwProbe ? "ENABLED" : "disabled");
 
     // Daftarkan callback load — panic kalau gagal (plugin tidak bisa lanjut)
     lilu.onKextLoadForce(&kextSKL, 1,
@@ -268,6 +327,13 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
         { kSymSafeRead32,  reinterpret_cast<mach_vm_address_t>(wrapSafeRead32),  orgSafeRead32  },
         { kSymForceWakeMT, reinterpret_cast<mach_vm_address_t>(wrapForceWakeMT), orgForceWakeMT },
         { kSymLastCtxRunTime, reinterpret_cast<mach_vm_address_t>(wrapLastCtxRunTime), orgLastCtxRunTime },
+        { kSymCSBaseInit,    reinterpret_cast<mach_vm_address_t>(wrapCSBaseInit),    orgCSBaseInit    },
+        { kSymHwStatusPage,  reinterpret_cast<mach_vm_address_t>(wrapHwStatusPage),  orgHwStatusPage  },
+        { kSymSharedBufVA,   reinterpret_cast<mach_vm_address_t>(wrapSharedBufVA),   orgSharedBufVA   },
+        { kSymSpinLock,      reinterpret_cast<mach_vm_address_t>(wrapSpinLock),      orgSpinLock      },
+        { kSymStatsTracker,  reinterpret_cast<mach_vm_address_t>(wrapStatsTracker),  orgStatsTracker  },
+        { kSymIrqBridge,     reinterpret_cast<mach_vm_address_t>(wrapIrqBridge),     orgIrqBridge     },
+        { kSymPeriodicTimer, reinterpret_cast<mach_vm_address_t>(wrapPeriodicTimer), orgPeriodicTimer },
     };
 
     // routeMultipleLong = long jump (safe untuk kernel text)
@@ -286,10 +352,19 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
         if (!orgSafeRead32)  SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSafeRead32);
         if (!orgForceWakeMT) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymForceWakeMT);
         if (!orgLastCtxRunTime) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymLastCtxRunTime);
+        if (!orgCSBaseInit)    SYSLOG("init", "GLKGfx: symbol not found: %s", kSymCSBaseInit);
+        if (!orgHwStatusPage)  SYSLOG("init", "GLKGfx: symbol not found: %s", kSymHwStatusPage);
+        if (!orgSharedBufVA)   SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSharedBufVA);
+        if (!orgSpinLock)      SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSpinLock);
+        if (!orgStatsTracker)  SYSLOG("init", "GLKGfx: symbol not found: %s", kSymStatsTracker);
+        if (!orgIrqBridge)     SYSLOG("init", "GLKGfx: symbol not found: %s", kSymIrqBridge);
+        if (!orgPeriodicTimer) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymPeriodicTimer);
         return false;
     }
 
-    SYSLOG("init", "GLKGfx: hooked 8 symbols (CSInit, GuCInit, RingInit, GuCLoadBin, SafeWrite32, SafeRead32, ForceWakeMT, LastCtxRunTime)");
+    SYSLOG("init", "GLKGfx: hooked 15 symbols (CSInit, CSBaseInit, GuCInit, RingInit, GuCLoadBin, "
+                   "SafeWrite32, SafeRead32, ForceWakeMT, LastCtxRunTime, "
+                   "HwStatusPage, SharedBufVA, SpinLock, StatsTracker, IrqBridge, PeriodicTimer)");
     return true;
 }
 
@@ -389,11 +464,15 @@ uint64_t GLKGfx::wrapSafeRead32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     return ret;
 }
 
-// Tahap E: forcewake.
-//   a1 = this, a2 = enable(bool), a3 = domain/mask, a4 = mask kedua (Ebjj).
-//   Kalau gagal, probe register forcewake lewat trampoline (bukan lewat hook,
-//   supaya tidak rekursi) lalu catat nilainya. Dengan -glkfwok, jalur enable
-//   dilaporkan sukses agar loop pemanggil berhenti.
+// Tahap E/F: forcewake.
+//   a1 = this, a2 = enable(bool), a3 = mask1, a4 = mask2 (symbol Ebjj).
+//   Nilai balik TIDAK boleh diperlakukan sebagai bool: jalur sukses keluar dengan
+//   pointer MMIO [this+0x11a8] di RAX (contoh nyata 0xFFFFFFC43E274000, AL=0).
+//   Karena itu probe hanya bergantung pada a2 (enable) dan boot-arg -glkfwprobe.
+//   Register ACK yang benar (dari disassembly 0x14c74):
+//     0xD84 ack render (setelah tulis 0xA278)
+//     0xD88 ack media  (setelah tulis 0xA270)
+//     0x130044 ack blitter (setelah tulis 0xA188)
 uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6) {
     ++hookCallCount;
@@ -407,18 +486,17 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         SYSLOG("hook", "GLKGfx: ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx -> %llu",
                hookCallCount, a1, a2, a3, a4, ret);
 
-    // Probe hanya saat gagal pada jalur enable, sekali di awal + sesekali
-    if (!ret && a2 && !fwProbeBusy && (glkTrace || glkForceWakeOk)) {
+    // Tahap F: probe ACK (hanya dengan -glkfwprobe). Logika ret tidak dipakai
+    // karena ret bukan bool. Hanya jalur enable (a2 != 0) yang diprobe.
+    if (glkFwProbe && a2 && !fwProbeBusy) {
         ++fwFailCount;
         if (fwFailCount <= 2 || (fwFailCount % 500) == 0) {
             fwProbeBusy = true;
             Fn rd = reinterpret_cast<Fn>(orgSafeRead32);
             if (rd) {
-                // Gen9/Gen9-LP: FORCEWAKE di 0xA188, ACK di 0xA18C,
-                // FORCEWAKE/ACK media di 0xA270/0xA274, blitter 0xA278/0xA27C
-                static const uint32_t regs[] = { 0xA180, 0xA188, 0xA18C, 0xA190,
-                                                 0xA270, 0xA274, 0xA278, 0xA27C };
-                SYSLOG("fwake", "GLKGfx: forcewake FAIL #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx",
+                static const uint32_t regs[] = { 0xD84, 0xD88, 0x130044,
+                                                 0xA188, 0xA270, 0xA278, 0xA18C, 0xA27C };
+                SYSLOG("fwake", "GLKGfx: forcewake probe #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx",
                        fwFailCount, a1, a2, a3, a4);
                 for (size_t i = 0; i < arrsize(regs); ++i) {
                     uint64_t v = rd(a1, regs[i], 0, 0, 0, 0);
@@ -427,15 +505,6 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
             }
             fwProbeBusy = false;
         }
-    }
-
-    // Tahap E: hanya jalur enable yang dipaksa sukses; jalur disable dibiarkan
-    if (glkForceWakeOk && a2 && !ret) {
-        if (fwOkOverrideCount < 4 || (fwOkOverrideCount % 2000) == 0)
-            SYSLOG("fwake", "GLKGfx: override forcewake false -> true (#%u)",
-                   fwOkOverrideCount + 1);
-        ++fwOkOverrideCount;
-        return 1;
     }
 
     return ret;
@@ -461,6 +530,83 @@ uint64_t GLKGfx::wrapLastCtxRunTime(uint64_t a1, uint64_t a2, uint64_t a3, uint6
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgLastCtxRunTime);
     return orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+}
+
+// ------------------------------------------------------------
+// Tahap F: bisect. Setiap fungsi punya penghitung sendiri (4 panggilan
+// pertama, lalu tiap 2000). Kalau memakai penghitung global, ENTER dari
+// fungsi yang macet bisa tidak pernah tercetak karena kuota sudah habis
+// oleh panggilan sebelumnya — justru informasi yang kita cari hilang.
+// ------------------------------------------------------------
+struct HookStat { const char *name; uint32_t count; };
+static HookStat hookStats[24];
+static uint32_t hookStatCount = 0;
+
+static bool hookWanted(const char *name) {
+    for (uint32_t i = 0; i < hookStatCount; ++i) {
+        if (hookStats[i].name == name) {
+            ++hookStats[i].count;
+            return hookStats[i].count <= 4 || (hookStats[i].count % 2000) == 0;
+        }
+    }
+    if (hookStatCount >= arrsize(hookStats)) return false;
+    hookStats[hookStatCount].name  = name;
+    hookStats[hookStatCount].count = 1;
+    ++hookStatCount;
+    return true;
+}
+
+// Pass-through murni + ENTER/LEAVE. LEAVE yang tidak pernah muncul berarti
+// fungsi itu (atau salah satu turunannya) tidak kembali.
+static uint64_t runBisect(const char *name, mach_vm_address_t tramp,
+                          uint64_t a1, uint64_t a2, uint64_t a3,
+                          uint64_t a4, uint64_t a5, uint64_t a6) {
+    bool want = hookWanted(name);
+    if (want)
+        SYSLOG("bisect", "GLKGfx: ENTER %s a1=0x%llx a2=0x%llx a3=0x%llx", name, a1, a2, a3);
+
+    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    Fn orig = reinterpret_cast<Fn>(tramp);
+    uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+
+    if (want)
+        SYSLOG("bisect", "GLKGfx: LEAVE %s ret=0x%llx", name, ret);
+    return ret;
+}
+
+uint64_t GLKGfx::wrapCSBaseInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                uint64_t a5, uint64_t a6) {
+    return runBisect("CmdStreamerInit", orgCSBaseInit, a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapHwStatusPage(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                  uint64_t a5, uint64_t a6) {
+    return runBisect("HwStatusPage", orgHwStatusPage, a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapSharedBufVA(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                 uint64_t a5, uint64_t a6) {
+    return runBisect("SharedBufVA", orgSharedBufVA, a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapSpinLock(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                              uint64_t a5, uint64_t a6) {
+    return runBisect("SpinLock::withOptions", orgSpinLock, a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapStatsTracker(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                  uint64_t a5, uint64_t a6) {
+    return runBisect("StatsTracker", orgStatsTracker, a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapIrqBridge(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                               uint64_t a5, uint64_t a6) {
+    return runBisect("IrqBridge", orgIrqBridge, a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapPeriodicTimer(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                   uint64_t a5, uint64_t a6) {
+    return runBisect("PeriodicTimer", orgPeriodicTimer, a1, a2, a3, a4, a5, a6);
 }
 
 // Tahap E: rate-limited. Sebelumnya logHook/logRet tanpa batas → boot 12/01
