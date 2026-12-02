@@ -29,12 +29,21 @@
 // Tahap J: trigger dump dipercepat (boot 12/02 Tahap I: dump 1000x tak ketangkap).
 //          Dump sekarang di: (1) release en=0 pola reset m1=0x7/m2=0x2, (2) 50x
 //          identik, (3) total ForceWakeMT >=10000. Alasan dump dicetak di header.
+// Tahap K: log penting (dump, ForceWakeMT #1-10, probe, bisect, init) pindah ke
+//          kprintf() supaya TERSIMPAN di log kernel (tahan hard-reset). os_log/
+//          SYSLOG hilang saat boot hang di-reset paksa (terbukti: glk_kext.log kosong).
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_util.hpp>
 #include <Headers/plugin_start.hpp>
+#include <IOKit/IOLib.h>   // kprintf() dideklarasikan di sini (bukan sys/kprintf.h)
+
+// Tahap K: log ke kprintf (buffer kernel) supaya TERSIMPAN seperti baris
+// AppleIntelSKLGraphics, tahan hard-reset. SYSLOG (os_log) hilang saat boot hang
+// di-reset paksa. Signature sengaja sama dengan SYSLOG (kategori diabaikan).
+#define GLKKLOG(cat, fmt, ...) kprintf(fmt "\n", ##__VA_ARGS__)
 
 // ============================================================
 // GLKGfx class definition
@@ -302,13 +311,13 @@ void GLKGfx::init() {
 
     // Tahap C: baca boot-arg sekali. Tanpa -glknofw, perilaku tetap Tahap B (pass-through).
     glkSkipFirmware = checkKernelArgument("-glknofw");
-    SYSLOG("init", "GLKGfx: -glknofw %s (skip GuC/HuC firmware load %s)",
+    GLKKLOG("init", "GLKGfx: -glknofw %s (skip GuC/HuC firmware load %s)",
            glkSkipFirmware ? "present" : "absent",
            glkSkipFirmware ? "ENABLED" : "disabled");
 
     // Tahap D: pengintai MMIO, opt-in
     glkTrace = checkKernelArgument("-glktrace");
-    SYSLOG("init", "GLKGfx: -glktrace %s (MMIO ring/forcewake tracing %s)",
+    GLKKLOG("init", "GLKGfx: -glktrace %s (MMIO ring/forcewake tracing %s)",
            glkTrace ? "present" : "absent",
            glkTrace ? "ENABLED" : "disabled");
 
@@ -316,7 +325,7 @@ void GLKGfx::init() {
 
     // Tahap F: probe ACK forcewake, opt-in terpisah
     glkFwProbe = checkKernelArgument("-glkfwprobe");
-    SYSLOG("init", "GLKGfx: -glkfwprobe %s (ACK probe %s)",
+    GLKKLOG("init", "GLKGfx: -glkfwprobe %s (ACK probe %s)",
            glkFwProbe ? "present" : "absent",
            glkFwProbe ? "ENABLED" : "disabled");
 
@@ -345,7 +354,7 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
         return false; // bukan kext target
     }
 
-    SYSLOG("init", "GLKGfx: SKLGraphics loaded at 0x%llx (size=0x%zx)", address, size);
+    GLKKLOG("init", "GLKGfx: SKLGraphics loaded at 0x%llx (size=0x%zx)", address, size);
 
     // Route requests: simbol -> wrapper + trampoline storage
     KernelPatcher::RouteRequest requests[] = {
@@ -392,7 +401,7 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
         return false;
     }
 
-    SYSLOG("init", "GLKGfx: hooked 15 symbols (CSInit, CSBaseInit, GuCInit, RingInit, GuCLoadBin, "
+    GLKKLOG("init", "GLKGfx: hooked 15 symbols (CSInit, CSBaseInit, GuCInit, RingInit, GuCLoadBin, "
                    "SafeWrite32, SafeRead32, ForceWakeMT, LastCtxRunTime, "
                    "HwStatusPage, SharedBufVA, SpinLock, StatsTracker, IrqBridge, PeriodicTimer)");
     return true;
@@ -445,7 +454,7 @@ uint64_t GLKGfx::wrapGuCLoadBin(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     logHook("GuCLoadBin", a1, orgGuCLoadBin);
 
     if (glkSkipFirmware) {
-        SYSLOG("hook", "GLKGfx: GuCLoadBin DILEWATI this=0x%llx reload=0x%llx -> return 0",
+        GLKKLOG("hook", "GLKGfx: GuCLoadBin DILEWATI this=0x%llx reload=0x%llx -> return 0",
                a1, a2);
         return 0;
     }
@@ -517,7 +526,7 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
 
     if (wantLog)
-        SYSLOG("hook", "GLKGfx: [#%u] ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx -> 0x%llx",
+        GLKKLOG("hook", "GLKGfx: [#%u] ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx -> 0x%llx",
                nextSeq(), fwCallCount, a1, a2, a3, a4, ret);
 
     // Tahap H: probe ACK via DIRECT MMIO, TANPA SafeRead32/forcewake.
@@ -534,7 +543,7 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
             uint64_t base = 0;
             if (a1)
                 base = *reinterpret_cast<volatile uint64_t *>(a1 + 0x11a8);
-            SYSLOG("fwake", "GLKGfx: [#%u] probe #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ret=0x%llx mmio=0x%llx",
+            GLKKLOG("fwake", "GLKGfx: [#%u] probe #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ret=0x%llx mmio=0x%llx",
                    nextSeq(), fwFailCount, a1, a2, a3, a4, ret, base);
             // Hanya deref kalau base menyerupai pointer kernel (0xffff....).
             if (base >= 0xffff000000000000ULL) {
@@ -546,10 +555,10 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
                 };
                 for (size_t i = 0; i < arrsize(regs); ++i) {
                     uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + regs[i]);
-                    SYSLOG("fwake", "GLKGfx:   reg[0x%x] = 0x%x", regs[i], v);
+                    GLKKLOG("fwake", "GLKGfx:   reg[0x%x] = 0x%x", regs[i], v);
                 }
             } else {
-                SYSLOG("fwake", "GLKGfx:   mmio base tidak valid, skip dump");
+                GLKKLOG("fwake", "GLKGfx:   mmio base tidak valid, skip dump");
             }
             fwProbeBusy = false;
         }
@@ -641,7 +650,7 @@ static uint64_t runBisect(const char *name, mach_vm_address_t tramp,
     uint32_t s = 0;
     if (want) {
         s = nextSeq();
-        SYSLOG("bisect", "GLKGfx: [#%u] ENTER %s a1=0x%llx a2=0x%llx a3=0x%llx", s, name, a1, a2, a3);
+        GLKKLOG("bisect", "GLKGfx: [#%u] ENTER %s a1=0x%llx a2=0x%llx a3=0x%llx", s, name, a1, a2, a3);
     }
 
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -649,7 +658,7 @@ static uint64_t runBisect(const char *name, mach_vm_address_t tramp,
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
 
     if (want)
-        SYSLOG("bisect", "GLKGfx: [#%u] LEAVE %s ret=0x%llx", s, name, ret);
+        GLKKLOG("bisect", "GLKGfx: [#%u] LEAVE %s ret=0x%llx", s, name, ret);
     return ret;
 }
 
@@ -706,10 +715,10 @@ static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
     uint64_t base = 0;
     if (thisPtr)
         base = *reinterpret_cast<volatile uint64_t *>(thisPtr + 0x11a8);
-    SYSLOG("ring", "GLKGfx: ===== HANG DUMP (sekali) reason=%s mmio=0x%llx this=0x%llx =====",
+    GLKKLOG("ring", "GLKGfx: ===== HANG DUMP (sekali) reason=%s mmio=0x%llx this=0x%llx =====",
            reason ? reason : "?", base, thisPtr);
     if (base < 0xffff000000000000ULL) {
-        SYSLOG("ring", "GLKGfx:   mmio base tidak valid, dump dibatalkan");
+        GLKKLOG("ring", "GLKGfx:   mmio base tidak valid, dump dibatalkan");
         return;
     }
     struct R { const char *name; uint32_t off; };
@@ -731,9 +740,9 @@ static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
     };
     for (size_t i = 0; i < arrsize(regs); ++i) {
         uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + regs[i].off);
-        SYSLOG("ring", "GLKGfx:   %s = 0x%x", regs[i].name, v);
+        GLKKLOG("ring", "GLKGfx:   %s = 0x%x", regs[i].name, v);
     }
-    SYSLOG("ring", "GLKGfx: ===== END HANG DUMP =====");
+    GLKKLOG("ring", "GLKGfx: ===== END HANG DUMP =====");
 }
 
 // Tahap E: rate-limited. Sebelumnya logHook/logRet tanpa batas → boot 12/01
