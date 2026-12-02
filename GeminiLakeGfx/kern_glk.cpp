@@ -783,14 +783,18 @@ uint64_t GLKGfx::wrapPeriodicTimer(uint64_t a1, uint64_t a2, uint64_t a3, uint64
 // SafeRead32/forcewake (lihat Tahap H). Urutan: offset paling aman dulu, yang
 // jauh/berisiko terakhir, supaya kalau ada yang fault nilai sebelumnya tercetak.
 //
-// Sumber offset (jangan ditebak):
-//   Ring RCS0 base = 0x2000 (Intel PRM Gen9 vol 2c / i915_reg.h):
-//     RING_TAIL=base+0x30, RING_HEAD=base+0x34, RING_START=base+0x38,
-//     RING_CTL=base+0x3c, RING_ACTHD=base+0x74, RING_MI_MODE=base+0x9c,
-//     RING_MODE_GEN7(GFX_MODE)=base+0x29c  -> 0x2030/0x2034/0x2038/0x203c/
-//     0x2074/0x209c/0x229c
-//   TIDAK YAKIN (belum diverifikasi ke i915_reg.h saat ini, jangan dianggap pasti):
-//     RING_IPEHR=0x2068, RING_INSTDONE=0x206c, GT_THREAD_STATUS=0x2050
+// Sumber offset (jangan ditebak) — Diverifikasi dari Linux v5.15
+// drivers/gpu/drm/i915/i915_reg.h:
+//   Ring RCS0 base = 0x2000 (RENDER_RING_BASE, baris 2510; PRB0_BASE=0x2030-0x30):
+//     RING_TAIL=+0x30 (L2528), RING_HEAD=+0x34 (L2529), RING_START=+0x38 (L2530),
+//     RING_CTL=+0x3c (L2531), RING_ACTHD=+0x74 (L2614), RING_MI_MODE=+0x9c (L2715),
+//     RING_MODE_GEN7(GFX_MODE)=+0x29c (L2857)
+//     -> 0x2030/0x2034/0x2038/0x203c/0x2074/0x209c/0x229c
+//   RING_IPEHR=+0x68 (L2701), RING_INSTDONE=+0x6c (L2710)  [sekarang FAKTA]
+//   GEN6_GT_THREAD_STATUS_REG = 0x13805C (L4104)  [sekarang FAKTA]
+//   CATATAN KOREKSI: 0x2050 BUKAN GT_THREAD_STATUS. Di i915_reg.h 0x2050 adalah
+//     GEN6_RC_SLEEP_PSMI_CONTROL (L3069). Label lama salah; sekarang dibaca dengan
+//     nama yang benar.
 //   Forcewake (Tahap H, terverifikasi di hardware): ACK 0xD84/0xD88/0x130044,
 //     request 0xA278
 static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
@@ -811,9 +815,10 @@ static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
         { "RING_CTL     (0x203C)",               0x203C },
         { "RING_ACTHD   (0x2074)",               0x2074 },
         { "RING_MI_MODE (0x209C)",               0x209C },
-        { "RING_IPEHR   (0x2068) TIDAK YAKIN",   0x2068 },
-        { "RING_INSTDONE(0x206C) TIDAK YAKIN",   0x206C },
-        { "GT_THREAD_STATUS(0x2050) TIDAK YAKIN",0x2050 },
+        { "RING_IPEHR   (0x2068)",               0x2068 },
+        { "RING_INSTDONE(0x206C)",               0x206C },
+        { "GT_THREAD_STATUS(0x13805C)",          0x13805C },
+        { "RC_SLEEP_PSMI_CONTROL(0x2050)",       0x2050 },
         { "RING_MODE/GFX_MODE(0x229C)",          0x229C },
         { "FW_ACK_render(0xD84)",                0xD84  },
         { "FW_ACK_media (0xD88)",                0xD88  },
