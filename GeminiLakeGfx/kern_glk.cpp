@@ -251,7 +251,10 @@ static const char * const kDumpLabels[] = {
 static void dumpRingOnce(uint64_t thisPtr, const char *reason);
 
 static inline uint64_t glkNowNs() {
-    return absolutetime_to_nanoseconds(mach_absolute_time());
+    // SDK macOS 15: absolutetime_to_nanoseconds(uint64_t, uint64_t *) -> void
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
 }
 static inline uint64_t glkElapsedMs() {
     if (!gAccelSeenNs) return 0;
