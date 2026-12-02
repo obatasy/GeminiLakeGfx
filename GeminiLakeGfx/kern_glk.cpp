@@ -26,6 +26,9 @@
 //          ENTER/LEAVE, dan dump register ring SEKALI saat terdeteksi hang (release
 //          en=0 berulang identik). Offset ring dari i915_reg.h; yang tak pasti
 //          ditandai TIDAK YAKIN.
+// Tahap J: trigger dump dipercepat (boot 12/02 Tahap I: dump 1000x tak ketangkap).
+//          Dump sekarang di: (1) release en=0 pola reset m1=0x7/m2=0x2, (2) 50x
+//          identik, (3) total ForceWakeMT >=10000. Alasan dump dicetak di header.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -200,7 +203,7 @@ static bool     fwProbeBusy = false;
 static uint32_t fwFailCount = 0;
 
 // Tahap I: dump register ring saat hang (direct MMIO, tanpa forcewake)
-static void dumpRingOnce(uint64_t thisPtr);
+static void dumpRingOnce(uint64_t thisPtr, const char *reason);
 
 // Tahap C: dibaca sekali saat init() dari boot-arg -glknofw
 static bool glkSkipFirmware = false;
@@ -552,19 +555,32 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         }
     }
 
-    // Tahap I: deteksi hang. Loop reset = panggilan release (en=0) dengan argumen
-    // IDENTIK terus-menerus. Kalau sudah 1000x berturut-turut, itu bukan akses
-    // register normal -> dump register ring SEKALI.
+    // Tahap J: deteksi hang, trigger LEBIH CEPAT dari Tahap I.
+    //   Boot 12/02 (Tahap I) dump 1000x tidak ketangkap: foto berhenti di
+    //   "busy timeout IGPU" sebelum loop reset selesai 1000 iterasi.
+    // Tiga trigger, semuanya dump SEKALI (ringDumped), yang pertama menang:
+    //   1) release en=0 dengan pola reset yang TERBUKTI dari boot hang
+    //      sebelumnya (mask1=0x7, mask2=0x2) -> dump di release pertama.
+    //   2) 50x release identik berturut-turut (turun dari 1000).
+    //   3) total panggilan ForceWakeMT >= 10000 (kalau argumen berubah-ubah).
     if (a2 == 0) {
+        bool resetSig = (a3 == 0x7 && a4 == 0x2);
         if (a3 == fwLastM1 && a4 == fwLastM2) {
             ++fwSameCount;
         } else {
             fwSameCount = 1; fwLastM1 = a3; fwLastM2 = a4;
         }
-        if (fwSameCount == 1000 && !ringDumped) {
+        if (!ringDumped && resetSig) {
             ringDumped = true;
-            dumpRingOnce(a1);
+            dumpRingOnce(a1, "reset-signature en=0 m1=0x7 m2=0x2");
+        } else if (!ringDumped && fwSameCount >= 50) {
+            ringDumped = true;
+            dumpRingOnce(a1, "identical-release >=50");
         }
+    }
+    if (!ringDumped && fwCallCount >= 10000) {
+        ringDumped = true;
+        dumpRingOnce(a1, "total ForceWakeMT >=10000");
     }
 
     return ret;
@@ -686,11 +702,12 @@ uint64_t GLKGfx::wrapPeriodicTimer(uint64_t a1, uint64_t a2, uint64_t a3, uint64
 //     RING_IPEHR=0x2068, RING_INSTDONE=0x206c, GT_THREAD_STATUS=0x2050
 //   Forcewake (Tahap H, terverifikasi di hardware): ACK 0xD84/0xD88/0x130044,
 //     request 0xA278
-static void dumpRingOnce(uint64_t thisPtr) {
+static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
     uint64_t base = 0;
     if (thisPtr)
         base = *reinterpret_cast<volatile uint64_t *>(thisPtr + 0x11a8);
-    SYSLOG("ring", "GLKGfx: ===== HANG DUMP (sekali) mmio=0x%llx this=0x%llx =====", base, thisPtr);
+    SYSLOG("ring", "GLKGfx: ===== HANG DUMP (sekali) reason=%s mmio=0x%llx this=0x%llx =====",
+           reason ? reason : "?", base, thisPtr);
     if (base < 0xffff000000000000ULL) {
         SYSLOG("ring", "GLKGfx:   mmio base tidak valid, dump dibatalkan");
         return;
