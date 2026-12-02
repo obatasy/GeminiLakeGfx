@@ -35,9 +35,13 @@
 // Tahap L: dump TERJADWAL (-glkdump). Log 12/02 membuktikan trigger Tahap J/K tidak
 //          pernah terpenuhi: hanya 10 panggilan ForceWakeMT per boot, semuanya
 //          mask2=0x1 (bukan pola reset 0x2), total jauh < 10000 -> HANG DUMP tidak
-//          pernah tercetak. Timer thread_call dijalankan 4/9/15/21/30 s setelah
-//          accelerator pertama terlihat, jadi tetap dump walau driver berhenti
-//          memanggil hook. Ditambah dump baseline di ForceWakeMT #10.
+//          pernah tercetak.
+// Tahap M: hasil boot 14:09/14:13/14:15 -> baseline #10 tercetak (RING_CTL=0x0,
+//          GT_THREAD_STATUS=0x80030301) tetapi reason=timer+4s.. TIDAK PERNAH
+//          muncul, jadi thread_call yang di-enter dari dalam ForceWakeMT tidak
+//          dieksekusi. Diganti IOTimerEventSource (workloop sendiri), base MMIO
+//          di-cache, header dump dicetak sebelum deref, plus trigger cadangan:
+//          dump pra-reset saat RING_CTL ditulis dan dump SafeRead >=5 s.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -45,8 +49,9 @@
 #include <Headers/kern_util.hpp>
 #include <Headers/plugin_start.hpp>
 #include <IOKit/IOLib.h>   // kprintf() dideklarasikan di sini (bukan sys/kprintf.h)
-#include <kern/clock.h>        // clock_interval_to_deadline
-#include <kern/thread_call.h>  // thread_call_allocate / thread_call_enter_delayed
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <kern/clock.h>        // absolutetime_to_nanoseconds
 
 // Tahap K: log ke kprintf (buffer kernel) supaya TERSIMPAN seperti baris
 // AppleIntelSKLGraphics, tahan hard-reset. SYSLOG (os_log) hilang saat boot hang
@@ -220,14 +225,22 @@ static bool     fwProbeBusy = false;
 static uint32_t fwFailCount = 0;
 
 // Tahap L: dump terjadwal. Aktif hanya dengan -glkdump.
-// Alasan: log 12/02 menunjukkan trigger Tahap J/K tidak pernah tercapai
-// (10 panggilan ForceWakeMT, mask2=0x1 semua). Timer ini berjalan di thread_call
-// sendiri sehingga tetap dump walaupun driver berhenti memanggil hook.
-static bool          glkRingTimer = false;
-static uint64_t      gAccelThis   = 0;
-static thread_call_t gDumpCall    = nullptr;
-static uint32_t      gDumpStep    = 0;
-static bool          gDumpStarted = false;
+// Tahap M: thread_call DIGANTI IOTimerEventSource. Log 12/02: "dump timer AKTIF"
+// tercetak tetapi tidak ada satu pun reason=timer+4s.. -> thread_call yang
+// di-enter dari dalam SafeForceWakeMultithreaded tidak pernah dieksekusi
+// (konteks driver bisa memegang lock/SPL). Workloop + timer event source punya
+// thread sendiri dan penjadwalan dilakukan dari konteks aman.
+static bool            glkRingTimer = false;
+static uint64_t        gAccelThis   = 0;
+static uint64_t        gAccelSeenNs = 0;   // waktu accelerator pertama terlihat
+static uint64_t        gMmioBase    = 0;   // cache [this+0x11a8], sekali saja
+static IOWorkLoop     *gDumpWL      = nullptr;
+static IOTimerEventSource *gDumpTimer = nullptr;
+static uint64_t        gTimerArmedNs = 0;
+static uint32_t        gDumpStep     = 0;
+static bool            gPreResetDumped = false;
+static bool            gReadDumped     = false;
+static uint32_t        gRingWrites     = 0;
 
 static const uint32_t kDumpDelayMs[] = { 4000, 9000, 15000, 21000, 30000 };
 static const char * const kDumpLabels[] = {
@@ -237,32 +250,44 @@ static const char * const kDumpLabels[] = {
 // Tahap I: dump register ring saat hang (direct MMIO, tanpa forcewake)
 static void dumpRingOnce(uint64_t thisPtr, const char *reason);
 
-static void glkScheduleDumpStep() {
-    if (!gDumpCall || gDumpStep >= arrsize(kDumpDelayMs)) return;
-    uint64_t deadline = 0;
-    // 1000000 = nanodetik per milidetik (skala absolut x86_64)
-    clock_interval_to_deadline(kDumpDelayMs[gDumpStep], 1000000, &deadline);
-    thread_call_enter_delayed(gDumpCall, deadline);
+static inline uint64_t glkNowNs() {
+    return absolutetime_to_nanoseconds(mach_absolute_time());
+}
+static inline uint64_t glkElapsedMs() {
+    if (!gAccelSeenNs) return 0;
+    uint64_t now = glkNowNs();
+    return now > gAccelSeenNs ? (now - gAccelSeenNs) / 1000000ULL : 0;
 }
 
-static void glkDumpTimerCb(thread_call_param_t, thread_call_param_t) {
+static void glkDumpTimerAction(OSObject *, IOTimerEventSource *sender) {
+    if (!glkRingTimer) return;
+
+    // Belum ada accelerator: poll pelan sampai muncul.
+    if (!gAccelThis) { sender->setTimeoutMS(250); return; }
+
+    // Baru terlihat: mulai jadwal dari langkah 0.
+    if (!gTimerArmedNs) {
+        gTimerArmedNs = glkNowNs();
+        gDumpStep = 0;
+        GLKKLOG("ring", "GLKGfx: timer armed (accelerator terlihat), dump dalam %u ms",
+               kDumpDelayMs[0]);
+        sender->setTimeoutMS(kDumpDelayMs[0]);
+        return;
+    }
+
     uint32_t i = gDumpStep;
     if (i >= arrsize(kDumpDelayMs)) return;
-    ++gDumpStep;
-    uint64_t thisPtr = gAccelThis;
-    if (thisPtr >= 0xffff000000000000ULL)
-        dumpRingOnce(thisPtr, kDumpLabels[i]);
-    else
-        GLKKLOG("ring", "GLKGfx: %s: accelerator belum terlihat, skip", kDumpLabels[i]);
-    glkScheduleDumpStep();
-}
 
-static void glkStartDumpTimer() {
-    if (!glkRingTimer || gDumpStarted || !gDumpCall) return;
-    gDumpStarted = true;
-    gDumpStep = 0;
-    glkScheduleDumpStep();
-    GLKKLOG("ring", "GLKGfx: dump timer AKTIF (4/9/15/21/30 s setelah accelerator)");
+    // Heartbeat dicetak SEBELUM menyentuh MMIO apa pun.
+    GLKKLOG("ring", "GLKGfx: timer cb step=%u (%s) elapsed=%llu ms", i, kDumpLabels[i],
+           (unsigned long long)glkElapsedMs());
+    dumpRingOnce(gAccelThis, kDumpLabels[i]);
+    ++gDumpStep;
+
+    if (gDumpStep < arrsize(kDumpDelayMs)) {
+        uint32_t delta = kDumpDelayMs[gDumpStep] - kDumpDelayMs[i];
+        sender->setTimeoutMS(delta);
+    }
 }
 
 
@@ -463,14 +488,21 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
                    "SafeWrite32, SafeRead32, ForceWakeMT, LastCtxRunTime, "
                    "HwStatusPage, SharedBufVA, SpinLock, StatsTracker, IrqBridge, PeriodicTimer)");
 
-    // Tahap L: alokasikan thread_call untuk dump terjadwal. Timer baru di-enter
-    // saat accelerator pertama terlihat (wrapForceWakeMT), karena objek accel
-    // belum ada pada saat kext di-patch.
+    // Tahap M: workloop + timer sendiri. Timer mulai polling 250 ms; jadwal dump
+    // 4/9/15/21/30 s baru dimulai setelah accelerator pertama terlihat.
     if (glkRingTimer) {
-        gDumpCall = thread_call_allocate(
-            reinterpret_cast<thread_call_func_t>(glkDumpTimerCb), nullptr);
-        GLKKLOG("ring", "GLKGfx: thread_call dump %s",
-               gDumpCall ? "siap" : "GAGAL dialokasikan");
+        gDumpWL = IOWorkLoop::workLoop();
+        if (gDumpWL) {
+            gDumpTimer = IOTimerEventSource::timerEventSource(nullptr, glkDumpTimerAction);
+            if (gDumpTimer && gDumpWL->addEventSource(gDumpTimer) == kIOReturnSuccess) {
+                gDumpTimer->setTimeoutMS(250);
+                GLKKLOG("ring", "GLKGfx: IOTimerEventSource siap (poll 250 ms, dump 4/9/15/21/30 s)");
+            } else {
+                GLKKLOG("ring", "GLKGfx: timer event source GAGAL didaftarkan");
+            }
+        } else {
+            GLKKLOG("ring", "GLKGfx: IOWorkLoop GAGAL dibuat");
+        }
     }
     return true;
 }
@@ -541,6 +573,19 @@ uint64_t GLKGfx::wrapGuCLoadBin(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
 // ------------------------------------------------------------
 uint64_t GLKGfx::wrapSafeWrite32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6) {
+    // Tahap M: rekam urutan tulis register ring (kprintf, dibatasi) supaya
+    // terlihat apakah RCS ring pernah di-enable, dan ambil snapshot SEBELUM
+    // driver menulis RING_CTL saat menangani hang (kondisi pra-reset).
+    if (glkRingTimer && gAccelSeenNs && (a2 == 0x2030 || a2 == 0x2038 || a2 == 0x203C) && gRingWrites < 32) {
+        ++gRingWrites;
+        GLKKLOG("ring", "GLKGfx: W32 ring reg[0x%llx] = 0x%llx (el=%llu ms)",
+               a2, a3, (unsigned long long)glkElapsedMs());
+    }
+    if (glkRingTimer && gAccelSeenNs && a2 == 0x203C && !gPreResetDumped && glkElapsedMs() >= 5000) {
+        gPreResetDumped = true;
+        dumpRingOnce(a1, "pre RING_CTL write (pra-reset)");
+    }
+
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgSafeWrite32);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
@@ -560,6 +605,14 @@ uint64_t GLKGfx::wrapSafeRead32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgSafeRead32);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+
+    // Tahap M: jaring pengaman. Kalau driver masih melakukan SafeRead setelah
+    // 5 detik sejak accelerator terlihat, ambil satu snapshot (sekali saja).
+    // Ini berjalan di konteks driver, jadi tidak bergantung pada timer.
+    if (glkRingTimer && gAccelSeenNs && !gReadDumped && glkElapsedMs() >= 5000) {
+        gReadDumped = true;
+        dumpRingOnce(a1, "safeRead >=5s");
+    }
     if (glkTrace && glkInterestingReg(a2) && traceReadCount < kTraceReadCap) {
         TraceSlot *s = traceSlotFor(a2);
         if (s && (!s->hasR || s->lastR != ret)) {
@@ -593,11 +646,18 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     Fn orig = reinterpret_cast<Fn>(orgForceWakeMT);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
 
-    // Tahap L: simpan pointer accelerator pertama yang valid, lalu mulai timer
-    // dump. Timer berjalan di thread_call sendiri, tidak bergantung pada hook.
+    // Tahap M: catat waktu + cache base MMIO sekali. Timer IOTimerEventSource
+    // membaca gAccelThis sendiri; tidak ada penjadwalan dari konteks driver.
     if (a1 >= 0xffff000000000000ULL) {
-        if (!gAccelThis) gAccelThis = a1;
-        glkStartDumpTimer();
+        if (!gAccelThis) {
+            gAccelThis = a1;
+            gAccelSeenNs = glkNowNs();
+        }
+        if (!gMmioBase) {
+            uint64_t b = *reinterpret_cast<volatile uint64_t *>(a1 + 0x11a8);
+            if (b >= 0xffff000000000000ULL)
+                gMmioBase = b;
+        }
     }
 
     if (wantLog)
@@ -798,11 +858,17 @@ uint64_t GLKGfx::wrapPeriodicTimer(uint64_t a1, uint64_t a2, uint64_t a3, uint64
 //   Forcewake (Tahap H, terverifikasi di hardware): ACK 0xD84/0xD88/0x130044,
 //     request 0xA278
 static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
-    uint64_t base = 0;
-    if (thisPtr)
+    // Tahap M: header dicetak SEBELUM menyentuh pointer apa pun. Kalau dump
+    // dipanggil dari timer, thisPtr bisa saja sudah tidak valid; jangan sampai
+    // deref membuat panic sebelum satu baris pun tercetak.
+    GLKKLOG("ring", "GLKGfx: ===== HANG DUMP reason=%s this=0x%llx =====",
+           reason ? reason : "?", thisPtr);
+
+    uint64_t base = gMmioBase;
+    if (base < 0xffff000000000000ULL && thisPtr >= 0xffff000000000000ULL)
         base = *reinterpret_cast<volatile uint64_t *>(thisPtr + 0x11a8);
-    GLKKLOG("ring", "GLKGfx: ===== HANG DUMP reason=%s mmio=0x%llx this=0x%llx =====",
-           reason ? reason : "?", base, thisPtr);
+
+    GLKKLOG("ring", "GLKGfx:   mmio=0x%llx", base);
     if (base < 0xffff000000000000ULL) {
         GLKKLOG("ring", "GLKGfx:   mmio base tidak valid, dump dibatalkan");
         return;
