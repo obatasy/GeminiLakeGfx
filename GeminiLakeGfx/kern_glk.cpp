@@ -15,6 +15,10 @@
 //              callee-nya, dengan penghitung per-fungsi. Fungsi yang mencetak
 //              ENTER tanpa LEAVE adalah tempat console mati.
 //          (c) probe ACK forcewake dipindah ke boot-arg terpisah -glkfwprobe
+// Tahap G: probe fwake diperbaiki. Boot 12/02: loop macet = jalur release (en=0),
+//          gating lama (a2!=0) membuat probe tak pernah jalan. Sekarang mengukur
+//          ACK Apple (0xD84/0xD88/0x130044) DAN kandidat i915 (0xA27C/0xA274/0xA18C)
+//          plus register request, pada en=0 maupun en=1.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -464,15 +468,16 @@ uint64_t GLKGfx::wrapSafeRead32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     return ret;
 }
 
-// Tahap E/F: forcewake.
+// Tahap E/F/G: forcewake.
 //   a1 = this, a2 = enable(bool), a3 = mask1, a4 = mask2 (symbol Ebjj).
-//   Nilai balik TIDAK boleh diperlakukan sebagai bool: jalur sukses keluar dengan
-//   pointer MMIO [this+0x11a8] di RAX (contoh nyata 0xFFFFFFC43E274000, AL=0).
-//   Karena itu probe hanya bergantung pada a2 (enable) dan boot-arg -glkfwprobe.
-//   Register ACK yang benar (dari disassembly 0x14c74):
+//   Nilai balik TIDAK boleh diperlakukan sebagai bool: keluar dengan pointer MMIO
+//   [this+0x11a8] di RAX (contoh nyata 0xFFFFFFFD1BCEB000, AL=0x00 = false).
+//   Boot 12/02: loop macet ada di jalur en=0 (release), ribuan panggilan.
+//   Register ACK (dugaan dari disassembly 0x14c74):
 //     0xD84 ack render (setelah tulis 0xA278)
 //     0xD88 ack media  (setelah tulis 0xA270)
 //     0x130044 ack blitter (setelah tulis 0xA188)
+//   Tahap G mengukur ini plus kandidat i915 (0xA27C/0xA274/0xA18C) langsung.
 uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6) {
     ++hookCallCount;
@@ -486,18 +491,28 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         SYSLOG("hook", "GLKGfx: ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx -> %llu",
                hookCallCount, a1, a2, a3, a4, ret);
 
-    // Tahap F: probe ACK (hanya dengan -glkfwprobe). Logika ret tidak dipakai
-    // karena ret bukan bool. Hanya jalur enable (a2 != 0) yang diprobe.
-    if (glkFwProbe && a2 && !fwProbeBusy) {
+    // Tahap G: probe ACK — DIPERBAIKI.
+    // Boot 12/02 membuktikan loop yang macet adalah jalur RELEASE (en=0), bukan
+    // jalur enable. Gating lama `a2 != 0` membuat probe TIDAK PERNAH jalan, jadi
+    // channel fwake kosong. Sekarang probe jalan untuk en=0 maupun en=1, dan
+    // mengukur DUA kandidat offset ACK sekaligus supaya hipotesis Apple-vs-i915
+    // diukur langsung, bukan diasumsikan:
+    //   tulis/request (Gen9): 0xA278 render, 0xA270 media, 0xA188 blitter
+    //   ACK versi Apple    : 0xD84, 0xD88, 0x130044
+    //   ACK versi i915     : 0xA27C, 0xA274, 0xA18C
+    if (glkFwProbe && !fwProbeBusy) {
         ++fwFailCount;
-        if (fwFailCount <= 2 || (fwFailCount % 500) == 0) {
+        if (fwFailCount <= 6 || (fwFailCount % 2000) == 0) {
             fwProbeBusy = true;
             Fn rd = reinterpret_cast<Fn>(orgSafeRead32);
             if (rd) {
-                static const uint32_t regs[] = { 0xD84, 0xD88, 0x130044,
-                                                 0xA188, 0xA270, 0xA278, 0xA18C, 0xA27C };
-                SYSLOG("fwake", "GLKGfx: forcewake probe #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx",
-                       fwFailCount, a1, a2, a3, a4);
+                static const uint32_t regs[] = {
+                    0xA278, 0xA270, 0xA188,          // request (ditulis driver)
+                    0xD84, 0xD88, 0x130044,          // ACK versi Apple
+                    0xA27C, 0xA274, 0xA18C           // ACK versi i915
+                };
+                SYSLOG("fwake", "GLKGfx: probe #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ret=0x%llx",
+                       fwFailCount, a1, a2, a3, a4, ret);
                 for (size_t i = 0; i < arrsize(regs); ++i) {
                     uint64_t v = rd(a1, regs[i], 0, 0, 0, 0);
                     SYSLOG("fwake", "GLKGfx:   reg[0x%x] = 0x%llx", regs[i], v);
