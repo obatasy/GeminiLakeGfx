@@ -19,6 +19,9 @@
 //          gating lama (a2!=0) membuat probe tak pernah jalan. Sekarang mengukur
 //          ACK Apple (0xD84/0xD88/0x130044) DAN kandidat i915 (0xA27C/0xA274/0xA18C)
 //          plus register request, pada en=0 maupun en=1.
+// Tahap H: probe baca DIRECT MMIO [this+0x11a8]+offset, tanpa SafeRead32. Boot 12/02
+//          probe lama cetak header lalu macet di rd() (SafeReadRegister32 memanggil
+//          forcewake lagi -> rekursi ke loop rusak). Ret bukan bool (pointer di RAX).
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -468,16 +471,19 @@ uint64_t GLKGfx::wrapSafeRead32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     return ret;
 }
 
-// Tahap E/F/G: forcewake.
+// Tahap E/F/G/H: forcewake.
 //   a1 = this, a2 = enable(bool), a3 = mask1, a4 = mask2 (symbol Ebjj).
-//   Nilai balik TIDAK boleh diperlakukan sebagai bool: keluar dengan pointer MMIO
-//   [this+0x11a8] di RAX (contoh nyata 0xFFFFFFFD1BCEB000, AL=0x00 = false).
-//   Boot 12/02: loop macet ada di jalur en=0 (release), ribuan panggilan.
+//   NILAI BALIK = pointer (base MMIO [this+0x11a8] di RAX), BUKAN bool. Low byte
+//   0x00 cuma karena align; tidak bisa dipakai menebak sukses/gagal. Karena itu
+//   -glkfwok dihapus, dan status nyata dibaca dari register ACK via direct MMIO.
+//   [this+0x11a8] = base MMIO (terkonfirmasi disassembly 0x14c74:
+//   mov rax,[rbx+0x11a8] lalu baca [rax+0xd84]).
 //   Register ACK (dugaan dari disassembly 0x14c74):
 //     0xD84 ack render (setelah tulis 0xA278)
 //     0xD88 ack media  (setelah tulis 0xA270)
 //     0x130044 ack blitter (setelah tulis 0xA188)
-//   Tahap G mengukur ini plus kandidat i915 (0xA27C/0xA274/0xA18C) langsung.
+//   Tahap H: dibaca langsung dari MMIO (base+offset), TANPA SafeRead32/forcewake,
+//   supaya tidak rekursi ke loop forcewake yang sedang rusak.
 uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6) {
     ++hookCallCount;
@@ -491,32 +497,36 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         SYSLOG("hook", "GLKGfx: ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx -> %llu",
                hookCallCount, a1, a2, a3, a4, ret);
 
-    // Tahap G: probe ACK — DIPERBAIKI.
-    // Boot 12/02 membuktikan loop yang macet adalah jalur RELEASE (en=0), bukan
-    // jalur enable. Gating lama `a2 != 0` membuat probe TIDAK PERNAH jalan, jadi
-    // channel fwake kosong. Sekarang probe jalan untuk en=0 maupun en=1, dan
-    // mengukur DUA kandidat offset ACK sekaligus supaya hipotesis Apple-vs-i915
-    // diukur langsung, bukan diasumsikan:
-    //   tulis/request (Gen9): 0xA278 render, 0xA270 media, 0xA188 blitter
-    //   ACK versi Apple    : 0xD84, 0xD88, 0x130044
-    //   ACK versi i915     : 0xA27C, 0xA274, 0xA18C
+    // Tahap H: probe ACK via DIRECT MMIO, TANPA SafeRead32/forcewake.
+    // Boot 12/02: (1) en=1 pun ret AL=0x00 = false, jadi forcewake gagal dari
+    // panggilan PERTAMA. (2) Probe lama mencetak header lalu MATI: thread macet
+    // di dalam rd() = SafeReadRegister32, yang memanggil forcewake lagi (loop
+    // rusak yang sama) -> rekursi tak berujung.
+    // Solusi: [this+0x11a8] adalah base MMIO (terkonfirmasi disassembly 0x14c74:
+    // mov rax,[rbx+0x11a8] lalu baca [rax+0xd84]). Kita baca langsung dari sana.
     if (glkFwProbe && !fwProbeBusy) {
         ++fwFailCount;
         if (fwFailCount <= 6 || (fwFailCount % 2000) == 0) {
             fwProbeBusy = true;
-            Fn rd = reinterpret_cast<Fn>(orgSafeRead32);
-            if (rd) {
+            uint64_t base = 0;
+            if (a1)
+                base = *reinterpret_cast<volatile uint64_t *>(a1 + 0x11a8);
+            SYSLOG("fwake", "GLKGfx: probe #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ret=0x%llx mmio=0x%llx",
+                   fwFailCount, a1, a2, a3, a4, ret, base);
+            // Hanya deref kalau base menyerupai pointer kernel (0xffff....).
+            if (base >= 0xffff000000000000ULL) {
                 static const uint32_t regs[] = {
                     0xA278, 0xA270, 0xA188,          // request (ditulis driver)
-                    0xD84, 0xD88, 0x130044,          // ACK versi Apple
-                    0xA27C, 0xA274, 0xA18C           // ACK versi i915
+                    0xD84, 0xD88,                    // ACK versi Apple (render, media)
+                    0xA27C, 0xA274, 0xA18C,          // ACK versi i915 (render, media, blitter)
+                    0x130044                         // ACK Apple blitter (offset jauh; dibaca terakhir)
                 };
-                SYSLOG("fwake", "GLKGfx: probe #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ret=0x%llx",
-                       fwFailCount, a1, a2, a3, a4, ret);
                 for (size_t i = 0; i < arrsize(regs); ++i) {
-                    uint64_t v = rd(a1, regs[i], 0, 0, 0, 0);
-                    SYSLOG("fwake", "GLKGfx:   reg[0x%x] = 0x%llx", regs[i], v);
+                    uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + regs[i]);
+                    SYSLOG("fwake", "GLKGfx:   reg[0x%x] = 0x%x", regs[i], v);
                 }
+            } else {
+                SYSLOG("fwake", "GLKGfx:   mmio base tidak valid, skip dump");
             }
             fwProbeBusy = false;
         }
