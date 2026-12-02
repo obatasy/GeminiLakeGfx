@@ -42,15 +42,20 @@
 //          dieksekusi. Diganti IOTimerEventSource (workloop sendiri), base MMIO
 //          di-cache, header dump dicetak sebelum deref, plus trigger cadangan:
 //          dump pra-reset saat RING_CTL ditulis dan dump SafeRead >=5 s.
+// Tahap N: audit glk_M.log -> boot 16:28 (Tahap M) tetap tanpa "timer armed"/
+//          "timer cb"/"W32 ring"/"safeRead >=5s" selama >=21 menit uptime.
+//          IOTimerEventSource yang dibuat di init() juga tidak pernah jalan.
+//          Ganti dengan kernel thread (IOCreateThread) yang dibuat LAZY saat
+//          accelerator pertama terlihat, cetak START + tick 1-3 s, lalu dump
+//          4/9/15/21/30 s. Hasil hook driver (count + lastRet) di-cache dan ikut
+//          dicetak, supaya tidak hilang oleh eviction log awal.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_util.hpp>
 #include <Headers/plugin_start.hpp>
-#include <IOKit/IOLib.h>   // kprintf() dideklarasikan di sini (bukan sys/kprintf.h)
-#include <IOKit/IOWorkLoop.h>
-#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOLib.h>   // kprintf(), IOCreateThread(), IOSleep()
 #include <kern/clock.h>        // absolutetime_to_nanoseconds
 
 // Tahap K: log ke kprintf (buffer kernel) supaya TERSIMPAN seperti baris
@@ -224,19 +229,23 @@ static bool     ringDumped = false;
 static bool     fwProbeBusy = false;
 static uint32_t fwFailCount = 0;
 
-// Tahap L: dump terjadwal. Aktif hanya dengan -glkdump.
+// Tahap L/N: dump terjadwal. Aktif hanya dengan -glkdump.
 // Tahap M: thread_call DIGANTI IOTimerEventSource. Log 12/02: "dump timer AKTIF"
 // tercetak tetapi tidak ada satu pun reason=timer+4s.. -> thread_call yang
 // di-enter dari dalam SafeForceWakeMultithreaded tidak pernah dieksekusi
 // (konteks driver bisa memegang lock/SPL). Workloop + timer event source punya
 // thread sendiri dan penjadwalan dilakukan dari konteks aman.
+// Tahap N: audit glk_M.log membuktikan IOTimerEventSource juga TIDAK PERNAH
+// jalan (tidak ada "timer armed"/"timer cb" selama >=21 menit). Timer yang
+// dibuat di init() terlalu dini. Sekarang kernel thread dibuat LAZY saat
+// forcewake pertama (accelerator hidup), lalu IOSleep + dump. Thread mencetak
+// START/tick SEBELUM menyentuh MMIO apa pun.
 static bool            glkRingTimer = false;
 static uint64_t        gAccelThis   = 0;
 static uint64_t        gAccelSeenNs = 0;   // waktu accelerator pertama terlihat
 static uint64_t        gMmioBase    = 0;   // cache [this+0x11a8], sekali saja
-static IOWorkLoop     *gDumpWL      = nullptr;
-static IOTimerEventSource *gDumpTimer = nullptr;
-static uint64_t        gTimerArmedNs = 0;
+static IOThread        gDumpThread  = nullptr;
+static volatile uint32_t gDumpThreadStarted = 0;
 static uint32_t        gDumpStep     = 0;
 static bool            gPreResetDumped = false;
 static bool            gReadDumped     = false;
@@ -244,7 +253,7 @@ static uint32_t        gRingWrites     = 0;
 
 static const uint32_t kDumpDelayMs[] = { 4000, 9000, 15000, 21000, 30000 };
 static const char * const kDumpLabels[] = {
-    "timer+4s", "timer+9s", "timer+15s", "timer+21s", "timer+30s"
+    "thread+4s", "thread+9s", "thread+15s", "thread+21s", "thread+30s"
 };
 
 // Tahap I: dump register ring saat hang (direct MMIO, tanpa forcewake)
@@ -262,35 +271,44 @@ static inline uint64_t glkElapsedMs() {
     return now > gAccelSeenNs ? (now - gAccelSeenNs) / 1000000ULL : 0;
 }
 
-static void glkDumpTimerAction(OSObject *, IOTimerEventSource *sender) {
-    if (!glkRingTimer) return;
+// Tahap N: cache hasil hook driver (count + lastRet) supaya tetap terbaca
+// walaupun baris init awal sudah ter-evict dari log.
+static void dumpHookCache();
 
-    // Belum ada accelerator: poll pelan sampai muncul.
-    if (!gAccelThis) { sender->setTimeoutMS(250); return; }
+static void glkDumpThreadFunc(void *arg) {
+    uint64_t thisPtr = reinterpret_cast<uint64_t>(arg);
 
-    // Baru terlihat: mulai jadwal dari langkah 0.
-    if (!gTimerArmedNs) {
-        gTimerArmedNs = glkNowNs();
-        gDumpStep = 0;
-        GLKKLOG("ring", "GLKGfx: timer armed (accelerator terlihat), dump dalam %u ms",
-               kDumpDelayMs[0]);
-        sender->setTimeoutMS(kDumpDelayMs[0]);
-        return;
+    // Baris pertama: bukti thread benar-benar dijadwalkan, sebelum MMIO apa pun.
+    GLKKLOG("ring", "GLKGfx: dump thread START this=0x%llx ring=%d fwprobe=%d trace=%d",
+           thisPtr, glkRingTimer ? 1 : 0, glkFwProbe ? 1 : 0, glkTrace ? 1 : 0);
+
+    // Tick 1-3 s: memisahkan "thread tidak jalan" dari "sistem mati <4 s".
+    for (uint32_t s = 1; s <= 3; ++s) {
+        IOSleep(1000);
+        GLKKLOG("ring", "GLKGfx: dump thread tick %u s (el=%llu ms)", s,
+               (unsigned long long)glkElapsedMs());
     }
 
-    uint32_t i = gDumpStep;
-    if (i >= arrsize(kDumpDelayMs)) return;
+    // Dump pada 4/9/15/21/30 s sejak accelerator pertama terlihat.
+    for (uint32_t i = 0; i < arrsize(kDumpDelayMs); ++i) {
+        uint64_t el = glkElapsedMs();
+        if (el < kDumpDelayMs[i])
+            IOSleep((unsigned)(kDumpDelayMs[i] - el));
 
-    // Heartbeat dicetak SEBELUM menyentuh MMIO apa pun.
-    GLKKLOG("ring", "GLKGfx: timer cb step=%u (%s) elapsed=%llu ms", i, kDumpLabels[i],
-           (unsigned long long)glkElapsedMs());
-    dumpRingOnce(gAccelThis, kDumpLabels[i]);
-    ++gDumpStep;
-
-    if (gDumpStep < arrsize(kDumpDelayMs)) {
-        uint32_t delta = kDumpDelayMs[gDumpStep] - kDumpDelayMs[i];
-        sender->setTimeoutMS(delta);
+        gDumpStep = i;
+        GLKKLOG("ring", "GLKGfx: thread dump step=%u (%s) elapsed=%llu ms", i,
+               kDumpLabels[i], (unsigned long long)glkElapsedMs());
+        dumpRingOnce(gAccelThis, kDumpLabels[i]);
+        dumpHookCache();
     }
+    gDumpThread = nullptr;
+}
+
+static inline void glkStartDumpThreadIfNeeded(uint64_t thisPtr) {
+    if (!glkRingTimer || gDumpThreadStarted) return;
+    gDumpThreadStarted = 1;
+    gDumpThread = IOCreateThread(glkDumpThreadFunc, reinterpret_cast<void *>(thisPtr));
+    GLKKLOG("ring", "GLKGfx: IOCreateThread %s", gDumpThread ? "OK" : "GAGAL");
 }
 
 
@@ -491,22 +509,11 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
                    "SafeWrite32, SafeRead32, ForceWakeMT, LastCtxRunTime, "
                    "HwStatusPage, SharedBufVA, SpinLock, StatsTracker, IrqBridge, PeriodicTimer)");
 
-    // Tahap M: workloop + timer sendiri. Timer mulai polling 250 ms; jadwal dump
-    // 4/9/15/21/30 s baru dimulai setelah accelerator pertama terlihat.
-    if (glkRingTimer) {
-        gDumpWL = IOWorkLoop::workLoop();
-        if (gDumpWL) {
-            gDumpTimer = IOTimerEventSource::timerEventSource(nullptr, glkDumpTimerAction);
-            if (gDumpTimer && gDumpWL->addEventSource(gDumpTimer) == kIOReturnSuccess) {
-                gDumpTimer->setTimeoutMS(250);
-                GLKKLOG("ring", "GLKGfx: IOTimerEventSource siap (poll 250 ms, dump 4/9/15/21/30 s)");
-            } else {
-                GLKKLOG("ring", "GLKGfx: timer event source GAGAL didaftarkan");
-            }
-        } else {
-            GLKKLOG("ring", "GLKGfx: IOWorkLoop GAGAL dibuat");
-        }
-    }
+    // Tahap N: tidak ada workloop/timer yang dibuat di init(). Thread dump
+    // dibuat lazy dari wrapForceWakeMT saat accelerator pertama terlihat, yaitu
+    // konteks driver penuh (bukan init kext yang terlalu dini).
+    if (glkRingTimer)
+        GLKKLOG("ring", "GLKGfx: -glkdump aktif, thread dump dibuat saat accelerator terlihat");
     return true;
 }
 
@@ -661,6 +668,8 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
             if (b >= 0xffff000000000000ULL)
                 gMmioBase = b;
         }
+        // Tahap N: mulai thread dump sekali, dari konteks driver (bukan init kext).
+        glkStartDumpThreadIfNeeded(a1);
     }
 
     if (wantLog)
@@ -768,7 +777,7 @@ uint64_t GLKGfx::wrapLastCtxRunTime(uint64_t a1, uint64_t a2, uint64_t a3, uint6
 // fungsi yang macet bisa tidak pernah tercetak karena kuota sudah habis
 // oleh panggilan sebelumnya — justru informasi yang kita cari hilang.
 // ------------------------------------------------------------
-struct HookStat { const char *name; uint32_t count; };
+struct HookStat { const char *name; uint32_t count; uint64_t lastRet; };
 static HookStat hookStats[24];
 static uint32_t hookStatCount = 0;
 
@@ -780,10 +789,27 @@ static bool hookWanted(const char *name) {
         }
     }
     if (hookStatCount >= arrsize(hookStats)) return false;
-    hookStats[hookStatCount].name  = name;
-    hookStats[hookStatCount].count = 1;
+    hookStats[hookStatCount].name    = name;
+    hookStats[hookStatCount].count   = 1;
+    hookStats[hookStatCount].lastRet = 0;
     ++hookStatCount;
     return true;
+}
+
+// Tahap N: simpan nilai balik terakhir tiap hook. Dicetak oleh thread dump
+// supaya hasil init driver tetap terlihat walau log awal sudah ter-evict.
+static void hookSetRet(const char *name, uint64_t ret) {
+    for (uint32_t i = 0; i < hookStatCount; ++i)
+        if (hookStats[i].name == name) { hookStats[i].lastRet = ret; return; }
+}
+
+static void dumpHookCache() {
+    GLKKLOG("ring", "GLKGfx: --- hook cache (%u fungsi) ---", hookStatCount);
+    for (uint32_t i = 0; i < hookStatCount; ++i) {
+        GLKKLOG("ring", "GLKGfx:   %s count=%u lastRet=0x%llx",
+               hookStats[i].name, hookStats[i].count,
+               (unsigned long long)hookStats[i].lastRet);
+    }
 }
 
 // Pass-through murni + ENTER/LEAVE. LEAVE yang tidak pernah muncul berarti
@@ -801,6 +827,7 @@ static uint64_t runBisect(const char *name, mach_vm_address_t tramp,
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(tramp);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+    hookSetRet(name, ret);
 
     if (want)
         GLKKLOG("bisect", "GLKGfx: [#%u] LEAVE %s ret=0x%llx", s, name, ret);
