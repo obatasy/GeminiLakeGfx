@@ -20,8 +20,12 @@
 //          ACK Apple (0xD84/0xD88/0x130044) DAN kandidat i915 (0xA27C/0xA274/0xA18C)
 //          plus register request, pada en=0 maupun en=1.
 // Tahap H: probe baca DIRECT MMIO [this+0x11a8]+offset, tanpa SafeRead32. Boot 12/02
-//          probe lama cetak header lalu macet di rd() (SafeReadRegister32 memanggil
+//          probe lama cetak header lalu macet di rd() (SafeRegister32 memanggil
 //          forcewake lagi -> rekursi ke loop rusak). Ret bukan bool (pointer di RAX).
+// Tahap I: log bersih (ForceWakeMT #1-#10 saja, tanpa %2000), nomor urut global
+//          ENTER/LEAVE, dan dump register ring SEKALI saat terdeteksi hang (release
+//          en=0 berulang identik). Offset ring dari i915_reg.h; yang tak pasti
+//          ditandai TIDAK YAKIN.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -174,13 +178,29 @@ static inline bool glkInterestingReg(uint64_t off) {
     return (off >= 0x2000 && off < 0x2100) || (off >= 0xA000 && off < 0xA300);
 }
 
-// Tahap E: penghitung panggilan hook, supaya log tidak membanjiri console
-static uint32_t hookCallCount = 0;
-static inline bool hookLogWanted(uint32_t n) { return n <= 4 || (n % 2000) == 0; }
+// Tahap I: nomor urut global supaya urutan ENTER/LEAVE jelas
+static uint32_t gSeq = 0;
+static inline uint32_t nextSeq() { return ++gSeq; }
 
-// Tahap E: probe register forcewake sekali saat gagal, tanpa rekursi
+// Tahap E/I: penghitung panggilan hook init (CSInit, GuCInit, RingInit, GuCLoadBin).
+// Tahap I: hanya 6 panggilan pertama per fungsi, lalu diam (console bersih).
+static uint32_t hookCallCount = 0;
+static inline bool hookLogWanted(uint32_t n) { return n <= 6; }
+
+// Tahap I: ForceWakeMT punya penghitung sendiri -> cetak #1..#10 saja (en=1 & en=0).
+static uint32_t fwCallCount = 0;
+
+// Tahap I: deteksi hang = release (en=0) berulang dengan argumen SAMA terus-menerus.
+static uint64_t fwLastM1 = 0, fwLastM2 = 0;
+static uint32_t fwSameCount = 0;
+static bool     ringDumped = false;
+
+// Tahap E: probe register forcewake, tanpa rekursi
 static bool     fwProbeBusy = false;
 static uint32_t fwFailCount = 0;
+
+// Tahap I: dump register ring saat hang (direct MMIO, tanpa forcewake)
+static void dumpRingOnce(uint64_t thisPtr);
 
 // Tahap C: dibaca sekali saat init() dari boot-arg -glknofw
 static bool glkSkipFirmware = false;
@@ -486,33 +506,33 @@ uint64_t GLKGfx::wrapSafeRead32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
 //   supaya tidak rekursi ke loop forcewake yang sedang rusak.
 uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6) {
-    ++hookCallCount;
-    bool wantLog = hookLogWanted(hookCallCount);
+    ++fwCallCount;
+    bool wantLog = (fwCallCount <= 10);
 
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgForceWakeMT);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
 
     if (wantLog)
-        SYSLOG("hook", "GLKGfx: ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx -> %llu",
-               hookCallCount, a1, a2, a3, a4, ret);
+        SYSLOG("hook", "GLKGfx: [#%u] ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx -> 0x%llx",
+               nextSeq(), fwCallCount, a1, a2, a3, a4, ret);
 
     // Tahap H: probe ACK via DIRECT MMIO, TANPA SafeRead32/forcewake.
-    // Boot 12/02: (1) en=1 pun ret AL=0x00 = false, jadi forcewake gagal dari
-    // panggilan PERTAMA. (2) Probe lama mencetak header lalu MATI: thread macet
-    // di dalam rd() = SafeReadRegister32, yang memanggil forcewake lagi (loop
-    // rusak yang sama) -> rekursi tak berujung.
+    // Boot 12/02: probe lama cetak header lalu MATI karena thread macet di dalam
+    // rd() = SafeReadRegister32, yang memanggil forcewake lagi (rekursi).
     // Solusi: [this+0x11a8] adalah base MMIO (terkonfirmasi disassembly 0x14c74:
     // mov rax,[rbx+0x11a8] lalu baca [rax+0xd84]). Kita baca langsung dari sana.
-    if (glkFwProbe && !fwProbeBusy) {
+    // Catatan: ret bukan bool (pointer di RAX); ACK 0xD84/0xD88/0x130044 = 0xa
+    // = request low bits -> forcewake BERHASIL. Lihat laporan Tahap H.
+    if (glkFwProbe && !fwProbeBusy && fwCallCount <= 10) {
         ++fwFailCount;
-        if (fwFailCount <= 6 || (fwFailCount % 2000) == 0) {
+        {
             fwProbeBusy = true;
             uint64_t base = 0;
             if (a1)
                 base = *reinterpret_cast<volatile uint64_t *>(a1 + 0x11a8);
-            SYSLOG("fwake", "GLKGfx: probe #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ret=0x%llx mmio=0x%llx",
-                   fwFailCount, a1, a2, a3, a4, ret, base);
+            SYSLOG("fwake", "GLKGfx: [#%u] probe #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ret=0x%llx mmio=0x%llx",
+                   nextSeq(), fwFailCount, a1, a2, a3, a4, ret, base);
             // Hanya deref kalau base menyerupai pointer kernel (0xffff....).
             if (base >= 0xffff000000000000ULL) {
                 static const uint32_t regs[] = {
@@ -529,6 +549,21 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
                 SYSLOG("fwake", "GLKGfx:   mmio base tidak valid, skip dump");
             }
             fwProbeBusy = false;
+        }
+    }
+
+    // Tahap I: deteksi hang. Loop reset = panggilan release (en=0) dengan argumen
+    // IDENTIK terus-menerus. Kalau sudah 1000x berturut-turut, itu bukan akses
+    // register normal -> dump register ring SEKALI.
+    if (a2 == 0) {
+        if (a3 == fwLastM1 && a4 == fwLastM2) {
+            ++fwSameCount;
+        } else {
+            fwSameCount = 1; fwLastM1 = a3; fwLastM2 = a4;
+        }
+        if (fwSameCount == 1000 && !ringDumped) {
+            ringDumped = true;
+            dumpRingOnce(a1);
         }
     }
 
@@ -571,7 +606,7 @@ static bool hookWanted(const char *name) {
     for (uint32_t i = 0; i < hookStatCount; ++i) {
         if (hookStats[i].name == name) {
             ++hookStats[i].count;
-            return hookStats[i].count <= 4 || (hookStats[i].count % 2000) == 0;
+            return hookStats[i].count <= 6;
         }
     }
     if (hookStatCount >= arrsize(hookStats)) return false;
@@ -587,15 +622,18 @@ static uint64_t runBisect(const char *name, mach_vm_address_t tramp,
                           uint64_t a1, uint64_t a2, uint64_t a3,
                           uint64_t a4, uint64_t a5, uint64_t a6) {
     bool want = hookWanted(name);
-    if (want)
-        SYSLOG("bisect", "GLKGfx: ENTER %s a1=0x%llx a2=0x%llx a3=0x%llx", name, a1, a2, a3);
+    uint32_t s = 0;
+    if (want) {
+        s = nextSeq();
+        SYSLOG("bisect", "GLKGfx: [#%u] ENTER %s a1=0x%llx a2=0x%llx a3=0x%llx", s, name, a1, a2, a3);
+    }
 
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(tramp);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
 
     if (want)
-        SYSLOG("bisect", "GLKGfx: LEAVE %s ret=0x%llx", name, ret);
+        SYSLOG("bisect", "GLKGfx: [#%u] LEAVE %s ret=0x%llx", s, name, ret);
     return ret;
 }
 
@@ -634,20 +672,67 @@ uint64_t GLKGfx::wrapPeriodicTimer(uint64_t a1, uint64_t a2, uint64_t a3, uint64
     return runBisect("PeriodicTimer", orgPeriodicTimer, a1, a2, a3, a4, a5, a6);
 }
 
+// Tahap I: dump register saat hang. Baca DIRECT MMIO [this+0x11a8]+offset, tanpa
+// SafeRead32/forcewake (lihat Tahap H). Urutan: offset paling aman dulu, yang
+// jauh/berisiko terakhir, supaya kalau ada yang fault nilai sebelumnya tercetak.
+//
+// Sumber offset (jangan ditebak):
+//   Ring RCS0 base = 0x2000 (Intel PRM Gen9 vol 2c / i915_reg.h):
+//     RING_TAIL=base+0x30, RING_HEAD=base+0x34, RING_START=base+0x38,
+//     RING_CTL=base+0x3c, RING_ACTHD=base+0x74, RING_MI_MODE=base+0x9c,
+//     RING_MODE_GEN7(GFX_MODE)=base+0x29c  -> 0x2030/0x2034/0x2038/0x203c/
+//     0x2074/0x209c/0x229c
+//   TIDAK YAKIN (belum diverifikasi ke i915_reg.h saat ini, jangan dianggap pasti):
+//     RING_IPEHR=0x2068, RING_INSTDONE=0x206c, GT_THREAD_STATUS=0x2050
+//   Forcewake (Tahap H, terverifikasi di hardware): ACK 0xD84/0xD88/0x130044,
+//     request 0xA278
+static void dumpRingOnce(uint64_t thisPtr) {
+    uint64_t base = 0;
+    if (thisPtr)
+        base = *reinterpret_cast<volatile uint64_t *>(thisPtr + 0x11a8);
+    SYSLOG("ring", "GLKGfx: ===== HANG DUMP (sekali) mmio=0x%llx this=0x%llx =====", base, thisPtr);
+    if (base < 0xffff000000000000ULL) {
+        SYSLOG("ring", "GLKGfx:   mmio base tidak valid, dump dibatalkan");
+        return;
+    }
+    struct R { const char *name; uint32_t off; };
+    static const R regs[] = {
+        { "RING_TAIL    (0x2030)",               0x2030 },
+        { "RING_HEAD    (0x2034)",               0x2034 },
+        { "RING_START   (0x2038)",               0x2038 },
+        { "RING_CTL     (0x203C)",               0x203C },
+        { "RING_ACTHD   (0x2074)",               0x2074 },
+        { "RING_MI_MODE (0x209C)",               0x209C },
+        { "RING_IPEHR   (0x2068) TIDAK YAKIN",   0x2068 },
+        { "RING_INSTDONE(0x206C) TIDAK YAKIN",   0x206C },
+        { "GT_THREAD_STATUS(0x2050) TIDAK YAKIN",0x2050 },
+        { "RING_MODE/GFX_MODE(0x229C)",          0x229C },
+        { "FW_ACK_render(0xD84)",                0xD84  },
+        { "FW_ACK_media (0xD88)",                0xD88  },
+        { "FW_REQ_render(0xA278)",               0xA278 },
+        { "FW_ACK_blitter(0x130044)",            0x130044 },
+    };
+    for (size_t i = 0; i < arrsize(regs); ++i) {
+        uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + regs[i].off);
+        SYSLOG("ring", "GLKGfx:   %s = 0x%x", regs[i].name, v);
+    }
+    SYSLOG("ring", "GLKGfx: ===== END HANG DUMP =====");
+}
+
 // Tahap E: rate-limited. Sebelumnya logHook/logRet tanpa batas → boot 12/01
 // membanjiri console dengan ribuan pasangan HOOK/RET ForceWakeMT sehingga
 // trace MMIO justru tidak terlihat sama sekali.
 void GLKGfx::logHook(const char *name, uint64_t thisPtr, mach_vm_address_t tramp) {
     ++hookCallCount;
     if (hookLogWanted(hookCallCount))
-        SYSLOG("hook", "GLKGfx: HOOK %s this=0x%llx tramp=0x%llx (#%u)",
-               name, thisPtr, tramp, hookCallCount);
+        SYSLOG("hook", "GLKGfx: [#%u] HOOK %s this=0x%llx tramp=0x%llx (#%u)",
+               nextSeq(), name, thisPtr, tramp, hookCallCount);
 }
 
 void GLKGfx::logRet(const char *name, uint64_t thisPtr, uint64_t retVal) {
     if (hookLogWanted(hookCallCount))
-        SYSLOG("hook", "GLKGfx: RET  %s this=0x%llx ret=0x%llx (#%u)",
-               name, thisPtr, retVal, hookCallCount);
+        SYSLOG("hook", "GLKGfx: [#%u] RET  %s this=0x%llx ret=0x%llx (#%u)",
+               nextSeq(), name, thisPtr, retVal, hookCallCount);
 }
 
 // ============================================================
