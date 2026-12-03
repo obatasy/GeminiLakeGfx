@@ -49,6 +49,14 @@
 //          accelerator pertama terlihat, cetak START + tick 1-3 s, lalu dump
 //          4/9/15/21/30 s. Hasil hook driver (count + lastRet) di-cache dan ikut
 //          dicetak, supaya tidak hilang oleh eviction log awal.
+// Tahap O: audit glk_N.log -> IOCreateThread OK di 36.412466 tetapi thread tidak
+//          pernah mencetak START; log berakhir 36.422666 (END HANG DUMP). Jadi
+//          kernel mati total ~10 ms setelah ForceWakeMT #1, bukan masalah timer/
+//          penjadwalan. Semua dump >10 ms mustahil. Fokus sekarang: rekam MMIO
+//          terakhir SEBELUM mati. logHook/logRet + SafeRead32/SafeWrite32 pindah
+//          ke kprintf (pre/post), probe dikecilkan 8->3 reg, dump MMIO #10
+//          dihapus (ganti marker) supaya tidak ikut memicu wedge, dan thread
+//          tidak lagi melakukan MMIO.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -251,6 +259,17 @@ static bool            gPreResetDumped = false;
 static bool            gReadDumped     = false;
 static uint32_t        gRingWrites     = 0;
 
+// Tahap O: rekam akses MMIO ke kprintf (tahan hard reset). Dibatasi supaya
+// buffer kernel (~129 baris) tidak banjir dan baris terakhir tetap terbaca.
+// Dipakai hanya kalau -glkdump aktif; tanpa itu tidak ada overhead/log.
+static uint32_t gRdLogCount = 0;
+static uint32_t gWrLogCount = 0;
+static uint32_t gFwLogCount = 0;
+static bool     gPass10Logged = false;
+static const uint32_t kRdLogCap = 120;
+static const uint32_t kWrLogCap = 120;
+static const uint32_t kFwLogCap = 40;
+
 static const uint32_t kDumpDelayMs[] = { 4000, 9000, 15000, 21000, 30000 };
 static const char * const kDumpLabels[] = {
     "thread+4s", "thread+9s", "thread+15s", "thread+21s", "thread+30s"
@@ -298,8 +317,11 @@ static void glkDumpThreadFunc(void *arg) {
         gDumpStep = i;
         GLKKLOG("ring", "GLKGfx: thread dump step=%u (%s) elapsed=%llu ms", i,
                kDumpLabels[i], (unsigned long long)glkElapsedMs());
-        dumpRingOnce(gAccelThis, kDumpLabels[i]);
-        dumpHookCache();
+        // Tahap O: thread TIDAK lagi membaca MMIO. Tujuannya hanya membuktikan
+        // kernel masih hidup; read MMIO dari konteks ini bisa ikut memicu wedge.
+        // Cache dicetak di step pertama & terakhir saja (25 baris x 5 = banjir).
+        if (i == 0 || i == arrsize(kDumpDelayMs) - 1)
+            dumpHookCache();
     }
     gDumpThread = nullptr;
 }
@@ -583,13 +605,14 @@ uint64_t GLKGfx::wrapGuCLoadBin(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
 // ------------------------------------------------------------
 uint64_t GLKGfx::wrapSafeWrite32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6) {
-    // Tahap M: rekam urutan tulis register ring (kprintf, dibatasi) supaya
-    // terlihat apakah RCS ring pernah di-enable, dan ambil snapshot SEBELUM
-    // driver menulis RING_CTL saat menangani hang (kondisi pra-reset).
-    if (glkRingTimer && gAccelSeenNs && (a2 == 0x2030 || a2 == 0x2038 || a2 == 0x203C) && gRingWrites < 32) {
-        ++gRingWrites;
-        GLKKLOG("ring", "GLKGfx: W32 ring reg[0x%llx] = 0x%llx (el=%llu ms)",
-               a2, a3, (unsigned long long)glkElapsedMs());
+    // Tahap O: SEMUA tulis MMIO dicatat (pre-orig) supaya akses terakhir
+    // sebelum hang tersimpan di kprintf. Dibatasi kWrLogCap baris.
+    if (glkRingTimer && gAccelSeenNs && gWrLogCount < kWrLogCap) {
+        uint32_t s = ++gWrLogCount;
+        if (a2 == 0x2030 || a2 == 0x2038 || a2 == 0x203C)
+            ++gRingWrites;
+        GLKKLOG("mmio", "GLKGfx: W32[#%u] reg=0x%llx val=0x%llx el=%llu ms",
+               s, a2, a3, (unsigned long long)glkElapsedMs());
     }
     if (glkRingTimer && gAccelSeenNs && a2 == 0x203C && !gPreResetDumped && glkElapsedMs() >= 5000) {
         gPreResetDumped = true;
@@ -612,9 +635,23 @@ uint64_t GLKGfx::wrapSafeWrite32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
 
 uint64_t GLKGfx::wrapSafeRead32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                 uint64_t a5, uint64_t a6) {
+    // Tahap O: cetak offset SEBELUM panggilan asli. Kalau read tidak pernah
+    // kembali, baris PRE inilah yang terakhir terlihat -> register yang macet.
+    bool logRd = (glkRingTimer && gAccelSeenNs && gRdLogCount < kRdLogCap);
+    uint32_t rdSeq = 0;
+    if (logRd) {
+        rdSeq = ++gRdLogCount;
+        GLKKLOG("mmio", "GLKGfx: R32[#%u] reg=0x%llx el=%llu ms PRE",
+               rdSeq, a2, (unsigned long long)glkElapsedMs());
+    }
+
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgSafeRead32);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+
+    if (logRd)
+        GLKKLOG("mmio", "GLKGfx: R32[#%u] reg=0x%llx -> 0x%llx POST",
+               rdSeq, a2, ret);
 
     // Tahap M: jaring pengaman. Kalau driver masih melakukan SafeRead setelah
     // 5 detik sejak accelerator terlihat, ambil satu snapshot (sekali saja).
@@ -672,9 +709,12 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         glkStartDumpThreadIfNeeded(a1);
     }
 
-    if (wantLog)
+    if (wantLog || (gAccelSeenNs && gFwLogCount < kFwLogCap)) {
+        if (fwCallCount > 10)
+            ++gFwLogCount;   // Tahap O: lanjut catat panggilan setelah #10
         GLKKLOG("hook", "GLKGfx: [#%u] ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx -> 0x%llx",
                nextSeq(), fwCallCount, a1, a2, a3, a4, ret);
+    }
 
     // Tahap H: probe ACK via DIRECT MMIO, TANPA SafeRead32/forcewake.
     // Boot 12/02: probe lama cetak header lalu MATI karena thread macet di dalam
@@ -694,11 +734,13 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
                    nextSeq(), fwFailCount, a1, a2, a3, a4, ret, base);
             // Hanya deref kalau base menyerupai pointer kernel (0xffff....).
             if (base >= 0xffff000000000000ULL) {
+                // Tahap O: 8 -> 3 register. Cukup request render, ACK render,
+                // ACK blitter. 8 reg x 10 probe = 90 baris memenuhi buffer
+                // kprintf dan menggeser semua baris init/bisect keluar log.
                 static const uint32_t regs[] = {
-                    0xA278, 0xA270, 0xA188,          // request (ditulis driver)
-                    0xD84, 0xD88,                    // ACK versi Apple (render, media)
-                    0xA27C, 0xA274, 0xA18C,          // ACK versi i915 (render, media, blitter)
-                    0x130044                         // ACK Apple blitter (offset jauh; dibaca terakhir)
+                    0xA278,   // request render (ditulis driver)
+                    0xD84,    // ACK render versi Apple
+                    0x130044  // ACK blitter versi Apple
                 };
                 for (size_t i = 0; i < arrsize(regs); ++i) {
                     uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + regs[i]);
@@ -739,11 +781,12 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         dumpRingOnce(a1, "total ForceWakeMT >=10000");
     }
 
-    // Tahap L: dump baseline di panggilan ke-10 (akhir siklus init yang teramati).
-    // Berguna sebagai pembanding terhadap dump timer setelah hang.
-    if (!ringDumped && fwCallCount >= 10) {
-        ringDumped = true;
-        dumpRingOnce(a1, "ForceWakeMT #10 baseline");
+    // Tahap O: dump MMIO #10 DIHAPUS. Di Tahap N dump ini selalu jatuh tepat
+    // sebelum kernel mati; 14 read langsung saat forcewake baru dilepas bisa
+    // ikut memicu wedge. Cukup satu marker, buffer kprintf jadi lega.
+    if (!gPass10Logged && fwCallCount >= 10) {
+        gPass10Logged = true;
+        GLKKLOG("ring", "GLKGfx: PASS ForceWakeMT #10 (dump MMIO #10 dihapus, Tahap O)");
     }
 
     return ret;
@@ -934,13 +977,13 @@ static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
 void GLKGfx::logHook(const char *name, uint64_t thisPtr, mach_vm_address_t tramp) {
     ++hookCallCount;
     if (hookLogWanted(hookCallCount))
-        SYSLOG("hook", "GLKGfx: [#%u] HOOK %s this=0x%llx tramp=0x%llx (#%u)",
+        GLKKLOG("hook", "GLKGfx: [#%u] HOOK %s this=0x%llx tramp=0x%llx (#%u)",
                nextSeq(), name, thisPtr, tramp, hookCallCount);
 }
 
 void GLKGfx::logRet(const char *name, uint64_t thisPtr, uint64_t retVal) {
     if (hookLogWanted(hookCallCount))
-        SYSLOG("hook", "GLKGfx: [#%u] RET  %s this=0x%llx ret=0x%llx (#%u)",
+        GLKKLOG("hook", "GLKGfx: [#%u] RET  %s this=0x%llx ret=0x%llx (#%u)",
                nextSeq(), name, thisPtr, retVal, hookCallCount);
 }
 
