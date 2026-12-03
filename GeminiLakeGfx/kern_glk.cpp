@@ -267,16 +267,17 @@ static uint32_t fwFailCount = 0;
 // (konteks driver bisa memegang lock/SPL). Workloop + timer event source punya
 // thread sendiri dan penjadwalan dilakukan dari konteks aman.
 // Tahap N: audit glk_M.log membuktikan IOTimerEventSource juga TIDAK PERNAH
-// jalan (tidak ada "timer armed"/"timer cb" selama >=21 menit). Timer yang
-// dibuat di init() terlalu dini. Sekarang kernel thread dibuat LAZY saat
-// forcewake pertama (accelerator hidup), lalu IOSleep + dump. Thread mencetak
-// START/tick SEBELUM menyentuh MMIO apa pun.
+// jalan (tidak ada "timer armed"/"timer cb" selama >=21 menit). Kernel thread
+// dibuat di init plugin (paling awal), dengan percobaan ulang terbatas dari
+// processKext / forcewake pertama. Thread mencetak START/tick SEBELUM menyentuh
+// MMIO apa pun.
 static bool            glkRingTimer = false;
 static uint64_t        gAccelThis   = 0;
 static uint64_t        gAccelSeenNs = 0;   // waktu accelerator pertama terlihat
 static uint64_t        gMmioBase    = 0;   // cache [this+0x11a8], sekali saja
 static IOThread        gDumpThread  = nullptr;
 static volatile uint32_t gDumpThreadStarted = 0;
+static uint32_t        gDumpThreadAttempts  = 0;
 static uint32_t        gDumpStep     = 0;
 static bool            gPreResetDumped = false;
 static bool            gReadDumped     = false;
@@ -351,9 +352,14 @@ static void glkDumpThreadFunc(void *arg) {
 
 static inline void glkStartDumpThreadIfNeeded(uint64_t thisPtr) {
     if (!glkRingTimer || gDumpThreadStarted) return;
-    gDumpThreadStarted = 1;
+    // Maksimal 3 percobaan: init plugin, processKext, forcewake pertama.
+    if (gDumpThreadAttempts >= 3) return;
+    ++gDumpThreadAttempts;
     gDumpThread = IOCreateThread(glkDumpThreadFunc, reinterpret_cast<void *>(thisPtr));
-    GLKKLOG("ring", "GLKGfx: IOCreateThread %s", gDumpThread ? "OK" : "GAGAL");
+    if (gDumpThread)
+        gDumpThreadStarted = 1;
+    GLKKLOG("ring", "GLKGfx: IOCreateThread attempt %u %s",
+            gDumpThreadAttempts, gDumpThread ? "OK" : "GAGAL");
 }
 
 
