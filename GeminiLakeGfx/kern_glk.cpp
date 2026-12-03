@@ -57,6 +57,12 @@
 //          ke kprintf (pre/post), probe dikecilkan 8->3 reg, dump MMIO #10
 //          dihapus (ganti marker) supaya tidak ikut memicu wedge, dan thread
 //          tidak lagi melakukan MMIO.
+// Tahap A (lanjutan setelah kontrol B): hook IntelAccelerator::SafeForceWake
+//          (pembungkus refcount, bukan Multithreaded) untuk merekam RA0 - gSklBase.
+//          Tujuannya mengidentifikasi call site LUAR yang memicu
+//          SafeForceWakeMultithreaded #17 (yang tidak pernah kembali). Thread dump
+//          dibuat lebih awal di init plugin / processKext supaya START/tick
+//          tercetak sebelum driver mencapai titik macet. Semua tetap observe-only.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -96,6 +102,8 @@ private:
     static mach_vm_address_t orgSafeWrite32;
     static mach_vm_address_t orgSafeRead32;
     static mach_vm_address_t orgForceWakeMT;
+    // Tahap A: pembungkus refcount SafeForceWake (bukan Multithreaded)
+    static mach_vm_address_t orgSafeForceWake;
 
     // Tahap D: null-guard streamer yang tidak ada di GLK (dari backtrace panic 07:47)
     static mach_vm_address_t orgLastCtxRunTime;
@@ -148,6 +156,8 @@ private:
                                    uint64_t a5, uint64_t a6);
     static uint64_t wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                     uint64_t a5, uint64_t a6);
+    static uint64_t wrapSafeForceWake(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                      uint64_t a5, uint64_t a6);
 
     // Tahap D: guard NULL — getLastContextRunTimeNS dipanggil dengan this==NULL
     static uint64_t wrapLastCtxRunTime(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -167,6 +177,7 @@ mach_vm_address_t GLKGfx::orgGuCLoadBin = 0;
 mach_vm_address_t GLKGfx::orgSafeWrite32 = 0;
 mach_vm_address_t GLKGfx::orgSafeRead32  = 0;
 mach_vm_address_t GLKGfx::orgForceWakeMT = 0;
+mach_vm_address_t GLKGfx::orgSafeForceWake = 0;
 mach_vm_address_t GLKGfx::orgLastCtxRunTime = 0;
 mach_vm_address_t GLKGfx::orgCSBaseInit = 0;
 mach_vm_address_t GLKGfx::orgHwStatusPage = 0;
@@ -175,6 +186,18 @@ mach_vm_address_t GLKGfx::orgSpinLock = 0;
 mach_vm_address_t GLKGfx::orgStatsTracker = 0;
 mach_vm_address_t GLKGfx::orgIrqBridge = 0;
 mach_vm_address_t GLKGfx::orgPeriodicTimer = 0;
+
+// Tahap A: base load AppleIntelSKLGraphics. RA0 dari wrapper SafeForceWake
+// dikurangi base ini menjadi offset di dalam binary, sehingga call site luar
+// bisa dicari langsung lewat disassembly.
+static mach_vm_address_t gSklBase = 0;
+static mach_vm_address_t gSklEnd  = 0;
+
+// Tahap A: batas baris terpisah supaya baris terakhir sebelum hang tetap muat.
+static constexpr uint32_t kSfwLogCap = 256;
+static uint32_t sfwCallCount = 0;
+static uint32_t sfwRetCount  = 0;
+static uint32_t guCLoadCallCount = 0;
 
 // Tahap D: dibaca sekali saat init() dari boot-arg -glktrace
 static bool glkTrace = false;
@@ -391,6 +414,11 @@ static const char * const kSymGuCLoadBin = "__ZN5IGGuC10loadBinaryEb";          
 static const char * const kSymSafeWrite32  = "__ZN16IntelAccelerator19SafeWriteRegister32Emj";        // FOUND
 static const char * const kSymSafeRead32   = "__ZN16IntelAccelerator18SafeReadRegister32Em";         // FOUND
 static const char * const kSymForceWakeMT  = "__ZN16IntelAccelerator26SafeForceWakeMultithreadedEbjj"; // FOUND
+// Tahap A: pembungkus refcount. Args (this, bool enable, uint32_t mask).
+// Nama mangled diverifikasi dari strtab AppleIntelSKLGraphics; alamat 0xF85A,
+// 81 call site langsung. Hook ini yang bisa memberikan RA0 call site LUAR,
+// karena wrapper Multithreaded hanya melihat pemanggil internalnya (0xFA27).
+static const char * const kSymSafeForceWake = "__ZN16IntelAccelerator13SafeForceWakeEbj";           // FOUND
 
 // Tahap D — null-guard. Diverifikasi dari strtab DAN dari backtrace panic:
 // panic 2026-12-01 07:47, RIP = kext_base + 0x22970 (fungsi + 0x4), CR2 = 0x70, RDI = 0
@@ -464,6 +492,14 @@ void GLKGfx::init() {
         this);
 
     SYSLOG("init", "GLKGfx: registered onKextLoadForce for AppleIntelSKLGraphics");
+
+    // Tahap A: buat thread dump SEDINI MUNGKIN di init plugin (bukan menunggu
+    // ForceWakeMT #1). Tahap O membuktikan thread yang dibuat di #1 tidak sempat
+    // mencetak START sebelum kernel macet. thisPtr=0 karena thread hanya
+    // mencetak log/cache (tidak membaca MMIO). Kalau gagal, processKext
+    // mencoba sekali lagi.
+    if (glkRingTimer)
+        glkStartDumpThreadIfNeeded(0);
 }
 
 bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
@@ -482,6 +518,10 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
 
     GLKKLOG("init", "GLKGfx: SKLGraphics loaded at 0x%llx (size=0x%zx)", address, size);
 
+    // Tahap A: simpan base untuk mengubah RA0 wrapper menjadi offset binary.
+    gSklBase = address;
+    gSklEnd  = address + size;
+
     // Route requests: simbol -> wrapper + trampoline storage
     KernelPatcher::RouteRequest requests[] = {
         { kSymCSInit,     reinterpret_cast<mach_vm_address_t>(wrapCSInit),     orgCSInit     },
@@ -491,6 +531,7 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
         { kSymSafeWrite32, reinterpret_cast<mach_vm_address_t>(wrapSafeWrite32), orgSafeWrite32 },
         { kSymSafeRead32,  reinterpret_cast<mach_vm_address_t>(wrapSafeRead32),  orgSafeRead32  },
         { kSymForceWakeMT, reinterpret_cast<mach_vm_address_t>(wrapForceWakeMT), orgForceWakeMT },
+        { kSymSafeForceWake, reinterpret_cast<mach_vm_address_t>(wrapSafeForceWake), orgSafeForceWake },
         { kSymLastCtxRunTime, reinterpret_cast<mach_vm_address_t>(wrapLastCtxRunTime), orgLastCtxRunTime },
         { kSymCSBaseInit,    reinterpret_cast<mach_vm_address_t>(wrapCSBaseInit),    orgCSBaseInit    },
         { kSymHwStatusPage,  reinterpret_cast<mach_vm_address_t>(wrapHwStatusPage),  orgHwStatusPage  },
@@ -516,6 +557,7 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
         if (!orgSafeWrite32) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSafeWrite32);
         if (!orgSafeRead32)  SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSafeRead32);
         if (!orgForceWakeMT) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymForceWakeMT);
+        if (!orgSafeForceWake) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSafeForceWake);
         if (!orgLastCtxRunTime) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymLastCtxRunTime);
         if (!orgCSBaseInit)    SYSLOG("init", "GLKGfx: symbol not found: %s", kSymCSBaseInit);
         if (!orgHwStatusPage)  SYSLOG("init", "GLKGfx: symbol not found: %s", kSymHwStatusPage);
@@ -527,15 +569,15 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
         return false;
     }
 
-    GLKKLOG("init", "GLKGfx: hooked 15 symbols (CSInit, CSBaseInit, GuCInit, RingInit, GuCLoadBin, "
-                   "SafeWrite32, SafeRead32, ForceWakeMT, LastCtxRunTime, "
+    GLKKLOG("init", "GLKGfx: hooked 16 symbols (CSInit, CSBaseInit, GuCInit, RingInit, GuCLoadBin, "
+                   "SafeWrite32, SafeRead32, ForceWakeMT, SafeForceWake, LastCtxRunTime, "
                    "HwStatusPage, SharedBufVA, SpinLock, StatsTracker, IrqBridge, PeriodicTimer)");
 
-    // Tahap N: tidak ada workloop/timer yang dibuat di init(). Thread dump
-    // dibuat lazy dari wrapForceWakeMT saat accelerator pertama terlihat, yaitu
-    // konteks driver penuh (bukan init kext yang terlalu dini).
+    // Tahap A: buat thread dump lebih awal. Init plugin sudah mencobanya;
+    // pemanggilan ini hanya jaring pengaman kalau percobaan itu gagal.
+    // thisPtr=0 karena thread hanya mencetak log/cache (tidak lagi membaca MMIO).
     if (glkRingTimer)
-        GLKKLOG("ring", "GLKGfx: -glkdump aktif, thread dump dibuat saat accelerator terlihat");
+        glkStartDumpThreadIfNeeded(0);
     return true;
 }
 
@@ -584,6 +626,15 @@ uint64_t GLKGfx::wrapRingInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
 uint64_t GLKGfx::wrapGuCLoadBin(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                 uint64_t a5, uint64_t a6) {
     logHook("GuCLoadBin", a1, orgGuCLoadBin);
+
+    // Tahap A: penanda tanpa batas cache hook (16 baris) supaya terlihat pasti
+    // apakah jalur load firmware benar-benar dipanggil atau dilewati.
+    if (guCLoadCallCount < 16) {
+        ++guCLoadCallCount;
+        GLKKLOG("hook", "GLKGfx: GuCLoadBin CALL[#%u] this=0x%llx reload=0x%llx skip=%d el=%llu ms",
+                guCLoadCallCount, a1, a2, glkSkipFirmware ? 1 : 0,
+                (unsigned long long)glkElapsedMs());
+    }
 
     if (glkSkipFirmware) {
         GLKKLOG("hook", "GLKGfx: GuCLoadBin DILEWATI this=0x%llx reload=0x%llx -> return 0",
@@ -705,7 +756,8 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
             if (b >= 0xffff000000000000ULL)
                 gMmioBase = b;
         }
-        // Tahap N: mulai thread dump sekali, dari konteks driver (bukan init kext).
+        // Tahap A: thread dump sudah dibuat lebih awal di processKext. Ini hanya
+        // jaring pengaman kalau pembuatan awal gagal (mis. -glkdump baru aktif).
         glkStartDumpThreadIfNeeded(a1);
     }
 
@@ -789,6 +841,61 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         GLKKLOG("ring", "GLKGfx: PASS ForceWakeMT #10 (dump MMIO #10 dihapus, Tahap O)");
     }
 
+    return ret;
+}
+
+// ------------------------------------------------------------
+// Tahap A: IntelAccelerator::SafeForceWake(bool enable, uint32_t mask)
+// Pembungkus refcount. Fakta dari disassembly:
+//   [this+0x11F0] refcount, [this+0x11F4] / [this+0x11F8] domain counters.
+//   SafeForceWakeMultithreaded hanya dipanggil pada transisi 0->1 / 1->0.
+// Wrapper ini TIDAK mengubah argumen maupun nilai balik. Yang direkam hanya:
+//   en, mask, refcount pra-panggilan, RA0 (alamat kembali di pemanggil LUAR),
+//   dan RA0 - gSklBase. Hanya 32 panggilan pertama + setiap transisi (0->1/1->0)
+//   yang dicetak, karena hanya transisi yang memanggil Multithreaded.
+// Dengan begitu call site yang memicu Multithreaded #17 bisa dicari di binary.
+// ------------------------------------------------------------
+uint64_t GLKGfx::wrapSafeForceWake(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                   uint64_t a5, uint64_t a6) {
+    ++sfwCallCount;
+
+    uint64_t ra = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+    bool inSkl = (gSklBase != 0) && (ra >= gSklBase) && (ra < gSklEnd);
+    uint64_t off = inSkl ? (ra - gSklBase) : 0;
+
+    // Baca refcount SEBELUM fungsi asli. Hanya panggilan transisi 0->1 / 1->0
+    // yang memanggil Multithreaded, jadi panggilan itulah yang wajib tercatat
+    // walau total panggilan besar. 32 panggilan pertama tetap dicatat semua
+    // untuk melihat pola nesting. Ini hanya read memori, bukan MMIO.
+    uint32_t preRef = 0;
+    bool haveRef = (a1 >= 0xffff000000000000ULL);
+    if (haveRef)
+        preRef = *reinterpret_cast<volatile uint32_t *>(a1 + 0x11F0);
+    bool transition = haveRef &&
+        ((a2 != 0 && preRef == 0) || (a2 == 0 && preRef == 1));
+    // Heartbeat tiap 64 panggilan: jaring pengaman kalau asumsi offset refcount
+    // ternyata salah, supaya pola panggilan tetap terlihat.
+    bool want = (sfwCallCount <= 32) || transition || (sfwCallCount % 64 == 0);
+
+    if (want && sfwCallCount <= kSfwLogCap) {
+        if (inSkl)
+            GLKKLOG("outer", "GLKGfx: SFW[#%u] en=%llu m=0x%llx ref=%u ra=0x%llx off=0x%llx el=%llu",
+                    sfwCallCount, a2, a3, preRef, ra, off, (unsigned long long)glkElapsedMs());
+        else
+            GLKKLOG("outer", "GLKGfx: SFW[#%u] en=%llu m=0x%llx ref=%u ra=0x%llx off=NA el=%llu",
+                    sfwCallCount, a2, a3, preRef, ra, (unsigned long long)glkElapsedMs());
+    }
+
+    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    Fn orig = reinterpret_cast<Fn>(orgSafeForceWake);
+    uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+
+    // RET hanya untuk enable (en!=0), dibatasi 64 baris. Kalau ENTER tercetak
+    // tetapi RET tidak, fungsi itu (atau Multithreaded di dalamnya) yang macet.
+    if (a2 != 0 && sfwRetCount < 64) {
+        ++sfwRetCount;
+        GLKKLOG("outer", "GLKGfx: SFW[#%u] RET=0x%llx", sfwCallCount, ret);
+    }
     return ret;
 }
 
