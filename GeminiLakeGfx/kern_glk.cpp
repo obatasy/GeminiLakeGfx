@@ -63,6 +63,16 @@
 //          SafeForceWakeMultithreaded #17 (yang tidak pernah kembali). Thread dump
 //          dibuat lebih awal di init plugin / processKext supaya START/tick
 //          tercetak sebelum driver mencapai titik macet. Semua tetap observe-only.
+// Tahap A2: log Tahap A tidak tertangkap (log yang dibawa berisi binary safe),
+//          jadi hook dilengkapi: (a) RA0+off pada setiap baris ForceWakeMT,
+//          (b) PRE-log untuk panggilan #11+ supaya panggilan yang macet di dalam
+//              Multithreaded tetap tercetak, (c) hook SafeForceWakeSecure,
+//              SafeForceWakeInterrupt, dan SafeForceWakeEb (bool) dengan RA0/off,
+//              (d) kegagalan routeMultipleLong dicetak via kprintf + nilai
+//              trampoline. Tetap observe-only, tanpa mengubah perilaku driver.
+//          FAKTA LC_SYMTAB: Secure=0x14FE8, Interrupt=0x14FA2, Bool=0x14FD8;
+//          call langsung ke Multithreaded 0x14C74 di 0xFA22, 0x1504B/0x1505F,
+//          dan tail-jmp 0x14FD3.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -104,6 +114,15 @@ private:
     static mach_vm_address_t orgForceWakeMT;
     // Tahap A: pembungkus refcount SafeForceWake (bukan Multithreaded)
     static mach_vm_address_t orgSafeForceWake;
+    // Tahap A2: tiga pembungkus lain yang juga bisa memicu Multithreaded.
+    // Disassembly membuktikan call langsung ke 0x14C74:
+    //   0xFA22  di SafeForceWakeEbj          -> type 1
+    //   0x1504B/0x1505F di SafeForceWakeSecure -> type = IGHwCsType + 3
+    //   0x14FD3 di SafeForceWakeInterrupt    -> type 2
+    // SafeForceWakeEb (bool) hanya tail-jmp ke SafeForceWakeEbj (mask 7).
+    static mach_vm_address_t orgSafeForceWakeSecure;
+    static mach_vm_address_t orgSafeForceWakeInterrupt;
+    static mach_vm_address_t orgSafeForceWakeBool;
 
     // Tahap D: null-guard streamer yang tidak ada di GLK (dari backtrace panic 07:47)
     static mach_vm_address_t orgLastCtxRunTime;
@@ -158,6 +177,12 @@ private:
                                     uint64_t a5, uint64_t a6);
     static uint64_t wrapSafeForceWake(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                       uint64_t a5, uint64_t a6);
+    static uint64_t wrapSafeForceWakeSecure(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                             uint64_t a5, uint64_t a6);
+    static uint64_t wrapSafeForceWakeInterrupt(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                               uint64_t a5, uint64_t a6);
+    static uint64_t wrapSafeForceWakeBool(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                          uint64_t a5, uint64_t a6);
 
     // Tahap D: guard NULL — getLastContextRunTimeNS dipanggil dengan this==NULL
     static uint64_t wrapLastCtxRunTime(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -178,6 +203,9 @@ mach_vm_address_t GLKGfx::orgSafeWrite32 = 0;
 mach_vm_address_t GLKGfx::orgSafeRead32  = 0;
 mach_vm_address_t GLKGfx::orgForceWakeMT = 0;
 mach_vm_address_t GLKGfx::orgSafeForceWake = 0;
+mach_vm_address_t GLKGfx::orgSafeForceWakeSecure = 0;
+mach_vm_address_t GLKGfx::orgSafeForceWakeInterrupt = 0;
+mach_vm_address_t GLKGfx::orgSafeForceWakeBool = 0;
 mach_vm_address_t GLKGfx::orgLastCtxRunTime = 0;
 mach_vm_address_t GLKGfx::orgCSBaseInit = 0;
 mach_vm_address_t GLKGfx::orgHwStatusPage = 0;
@@ -197,6 +225,15 @@ static mach_vm_address_t gSklEnd  = 0;
 static constexpr uint32_t kSfwLogCap = 256;
 static uint32_t sfwCallCount = 0;
 static uint32_t sfwRetCount  = 0;
+// Tahap A2: penghitung terpisah untuk tiga jalur pembungkus lain. Cap kecil
+// supaya buffer kprintf tidak habis oleh jalur yang tidak relevan.
+static uint32_t sfwSecureCount = 0;
+static uint32_t sfwSecureRetCount = 0;
+static uint32_t sfwIntCount = 0;
+static uint32_t sfwIntRetCount = 0;
+static uint32_t sfwBoolCount = 0;
+static uint32_t sfwBoolRetCount = 0;
+static constexpr uint32_t kSfwOtherCap = 96;
 static uint32_t guCLoadCallCount = 0;
 
 // Tahap D: dibaca sekali saat init() dari boot-arg -glktrace
@@ -425,6 +462,19 @@ static const char * const kSymForceWakeMT  = "__ZN16IntelAccelerator26SafeForceW
 // 81 call site langsung. Hook ini yang bisa memberikan RA0 call site LUAR,
 // karena wrapper Multithreaded hanya melihat pemanggil internalnya (0xFA27).
 static const char * const kSymSafeForceWake = "__ZN16IntelAccelerator13SafeForceWakeEbj";           // FOUND
+// Tahap A2 — tiga jalur lain yang bisa memicu Multithreaded. Nama mangled dan
+// n_value diverifikasi dari LC_SYMTAB AppleIntelSKLGraphics 18.0.8:
+//   __ZN16IntelAccelerator19SafeForceWakeSecureEbj10IGHwCsType = 0x14FE8
+//   __ZN16IntelAccelerator22SafeForceWakeInterruptEbj          = 0x14FA2
+//   __ZN16IntelAccelerator13SafeForceWakeEb                    = 0x14FD8
+// Call langsung ke Multithreaded (0x14C74) dari disassembly:
+//   Secure: 0x1504B (en=1) dan 0x1505F (en=0), type = IGHwCsType+3
+//   Interrupt: tail-jmp 0x14FD3, type 2
+//   SafeForceWakeEbj: call 0xFA22, type 1
+//   SafeForceWakeEb: tail-jmp 0x14FE2 ke SafeForceWakeEbj dengan mask 7
+static const char * const kSymSafeForceWakeSecure    = "__ZN16IntelAccelerator19SafeForceWakeSecureEbj10IGHwCsType"; // FOUND
+static const char * const kSymSafeForceWakeInterrupt = "__ZN16IntelAccelerator22SafeForceWakeInterruptEbj";          // FOUND
+static const char * const kSymSafeForceWakeBool      = "__ZN16IntelAccelerator13SafeForceWakeEb";                    // FOUND
 
 // Tahap D — null-guard. Diverifikasi dari strtab DAN dari backtrace panic:
 // panic 2026-12-01 07:47, RIP = kext_base + 0x22970 (fungsi + 0x4), CR2 = 0x70, RDI = 0
@@ -546,38 +596,54 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
         { kSymStatsTracker,  reinterpret_cast<mach_vm_address_t>(wrapStatsTracker),  orgStatsTracker  },
         { kSymIrqBridge,     reinterpret_cast<mach_vm_address_t>(wrapIrqBridge),     orgIrqBridge     },
         { kSymPeriodicTimer, reinterpret_cast<mach_vm_address_t>(wrapPeriodicTimer), orgPeriodicTimer },
+        // Tahap A2: jalur pembungkus lain. Ditaruh paling akhir supaya hook lama
+        // tidak berubah posisi. Secure paling belakang sesuai rencana A2.
+        { kSymSafeForceWakeInterrupt, reinterpret_cast<mach_vm_address_t>(wrapSafeForceWakeInterrupt), orgSafeForceWakeInterrupt },
+        { kSymSafeForceWakeBool,      reinterpret_cast<mach_vm_address_t>(wrapSafeForceWakeBool),      orgSafeForceWakeBool      },
+        { kSymSafeForceWakeSecure,    reinterpret_cast<mach_vm_address_t>(wrapSafeForceWakeSecure),    orgSafeForceWakeSecure    },
     };
 
     // routeMultipleLong = long jump (safe untuk kernel text)
     bool ok = patcher.routeMultipleLong(index, requests, arrsize(requests), address, size);
     if (!ok) {
         KernelPatcher::Error err = patcher.getError();
-        SYSLOG("init", "GLKGfx: routeMultipleLong failed, error=%d", (int)err);
+        // Tahap A2: kprintf (bukan SYSLOG) supaya tetap tersimpan kalau boot
+        // hang di-reset paksa. Cetak trampoline yang paling relevan untuk
+        // membuktikan apakah hook terpasang sebagian atau tidak sama sekali.
+        GLKKLOG("init", "GLKGfx: routeMultipleLong failed error=%d orgForceWakeMT=0x%llx "
+                "orgSafeForceWake=0x%llx orgSafeForceWakeSecure=0x%llx "
+                "orgSafeForceWakeInterrupt=0x%llx orgSafeForceWakeBool=0x%llx",
+                (int)err, orgForceWakeMT, orgSafeForceWake, orgSafeForceWakeSecure,
+                orgSafeForceWakeInterrupt, orgSafeForceWakeBool);
         patcher.clearError();
 
         // Log missing symbols individually — cek langsung trampoline
-        if (!orgCSInit)     SYSLOG("init", "GLKGfx: symbol not found: %s", kSymCSInit);
-        if (!orgGuCInit)    SYSLOG("init", "GLKGfx: symbol not found: %s", kSymGuCInit);
-        if (!orgRingInit)   SYSLOG("init", "GLKGfx: symbol not found: %s", kSymRingInit);
-        if (!orgGuCLoadBin) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymGuCLoadBin);
-        if (!orgSafeWrite32) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSafeWrite32);
-        if (!orgSafeRead32)  SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSafeRead32);
-        if (!orgForceWakeMT) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymForceWakeMT);
-        if (!orgSafeForceWake) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSafeForceWake);
-        if (!orgLastCtxRunTime) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymLastCtxRunTime);
-        if (!orgCSBaseInit)    SYSLOG("init", "GLKGfx: symbol not found: %s", kSymCSBaseInit);
-        if (!orgHwStatusPage)  SYSLOG("init", "GLKGfx: symbol not found: %s", kSymHwStatusPage);
-        if (!orgSharedBufVA)   SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSharedBufVA);
-        if (!orgSpinLock)      SYSLOG("init", "GLKGfx: symbol not found: %s", kSymSpinLock);
-        if (!orgStatsTracker)  SYSLOG("init", "GLKGfx: symbol not found: %s", kSymStatsTracker);
-        if (!orgIrqBridge)     SYSLOG("init", "GLKGfx: symbol not found: %s", kSymIrqBridge);
-        if (!orgPeriodicTimer) SYSLOG("init", "GLKGfx: symbol not found: %s", kSymPeriodicTimer);
+        if (!orgCSInit)     GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymCSInit);
+        if (!orgGuCInit)    GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymGuCInit);
+        if (!orgRingInit)   GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymRingInit);
+        if (!orgGuCLoadBin) GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymGuCLoadBin);
+        if (!orgSafeWrite32) GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymSafeWrite32);
+        if (!orgSafeRead32)  GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymSafeRead32);
+        if (!orgForceWakeMT) GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymForceWakeMT);
+        if (!orgSafeForceWake) GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymSafeForceWake);
+        if (!orgLastCtxRunTime) GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymLastCtxRunTime);
+        if (!orgCSBaseInit)    GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymCSBaseInit);
+        if (!orgHwStatusPage)  GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymHwStatusPage);
+        if (!orgSharedBufVA)   GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymSharedBufVA);
+        if (!orgSpinLock)      GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymSpinLock);
+        if (!orgStatsTracker)  GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymStatsTracker);
+        if (!orgIrqBridge)     GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymIrqBridge);
+        if (!orgPeriodicTimer) GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymPeriodicTimer);
+        if (!orgSafeForceWakeSecure)    GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymSafeForceWakeSecure);
+        if (!orgSafeForceWakeInterrupt) GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymSafeForceWakeInterrupt);
+        if (!orgSafeForceWakeBool)      GLKKLOG("init", "GLKGfx: symbol not found: %s", kSymSafeForceWakeBool);
         return false;
     }
 
-    GLKKLOG("init", "GLKGfx: hooked 16 symbols (CSInit, CSBaseInit, GuCInit, RingInit, GuCLoadBin, "
+    GLKKLOG("init", "GLKGfx: hooked 19 symbols (CSInit, CSBaseInit, GuCInit, RingInit, GuCLoadBin, "
                    "SafeWrite32, SafeRead32, ForceWakeMT, SafeForceWake, LastCtxRunTime, "
-                   "HwStatusPage, SharedBufVA, SpinLock, StatsTracker, IrqBridge, PeriodicTimer)");
+                   "HwStatusPage, SharedBufVA, SpinLock, StatsTracker, IrqBridge, PeriodicTimer, "
+                   "SafeForceWakeInterrupt, SafeForceWakeBool, SafeForceWakeSecure)");
 
     // Tahap A: buat thread dump lebih awal. Init plugin sudah mencobanya;
     // pemanggilan ini hanya jaring pengaman kalau percobaan itu gagal.
@@ -746,6 +812,30 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     ++fwCallCount;
     bool wantLog = (fwCallCount <= 10);
 
+    // Tahap A2: RA0 di sini adalah pemanggil LANGSUNG Multithreaded di dalam
+    // driver. Dari disassembly, nilai yang mungkin:
+    //   0xFA27        -> SafeForceWakeEbj (type 1)
+    //   0x1504B/0x1505F -> SafeForceWakeSecure (type = IGHwCsType+3)
+    //   0x14FD3       -> SafeForceWakeInterrupt (type 2)
+    uint64_t ra = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+    bool inSkl = (gSklBase != 0) && (ra >= gSklBase) && (ra < gSklEnd);
+    uint64_t off = inSkl ? (ra - gSklBase) : 0;
+
+    // Tahap A2: panggilan ke-11+ dicatat SEBELUM orig. Wrapper lama mencetak
+    // setelah orig, jadi panggilan yang benar-benar macet di dalam
+    // Multithreaded tidak pernah tercetak (sebabnya #17 jadi baris terakhir).
+    // PRE memastikan panggilan berikutnya tetap terekam walau tidak kembali.
+    bool preLog = (!wantLog && gAccelSeenNs && gFwLogCount < kFwLogCap);
+    if (preLog) {
+        ++gFwLogCount;
+        if (inSkl)
+            GLKKLOG("hook", "GLKGfx: [#%u] ForceWakeMT #%u PRE this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ra=0x%llx off=0x%llx el=%llu ms",
+                    nextSeq(), fwCallCount, a1, a2, a3, a4, ra, off, (unsigned long long)glkElapsedMs());
+        else
+            GLKKLOG("hook", "GLKGfx: [#%u] ForceWakeMT #%u PRE this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ra=0x%llx off=NA el=%llu ms",
+                    nextSeq(), fwCallCount, a1, a2, a3, a4, ra, (unsigned long long)glkElapsedMs());
+    }
+
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgForceWakeMT);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
@@ -767,11 +857,13 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         glkStartDumpThreadIfNeeded(a1);
     }
 
-    if (wantLog || (gAccelSeenNs && gFwLogCount < kFwLogCap)) {
-        if (fwCallCount > 10)
-            ++gFwLogCount;   // Tahap O: lanjut catat panggilan setelah #10
-        GLKKLOG("hook", "GLKGfx: [#%u] ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx -> 0x%llx",
-               nextSeq(), fwCallCount, a1, a2, a3, a4, ret);
+    if (wantLog) {
+        if (inSkl)
+            GLKKLOG("hook", "GLKGfx: [#%u] ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ra=0x%llx off=0x%llx -> 0x%llx",
+                   nextSeq(), fwCallCount, a1, a2, a3, a4, ra, off, ret);
+        else
+            GLKKLOG("hook", "GLKGfx: [#%u] ForceWakeMT #%u this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ra=0x%llx off=NA -> 0x%llx",
+                   nextSeq(), fwCallCount, a1, a2, a3, a4, ra, ret);
     }
 
     // Tahap H: probe ACK via DIRECT MMIO, TANPA SafeRead32/forcewake.
@@ -901,6 +993,105 @@ uint64_t GLKGfx::wrapSafeForceWake(uint64_t a1, uint64_t a2, uint64_t a3, uint64
     if (a2 != 0 && sfwRetCount < 64) {
         ++sfwRetCount;
         GLKKLOG("outer", "GLKGfx: SFW[#%u] RET=0x%llx", sfwCallCount, ret);
+    }
+    return ret;
+}
+
+// Tahap A2: helper offset binary untuk ketiga pembungkus lain.
+static inline bool glkSfwOffset(uint64_t ra, uint64_t *off) {
+    if (gSklBase != 0 && ra >= gSklBase && ra < gSklEnd) {
+        *off = ra - gSklBase;
+        return true;
+    }
+    return false;
+}
+
+// ------------------------------------------------------------
+// Tahap A2: tiga jalur lain yang bisa memicu Multithreaded.
+// Semua pass-through murni; hanya mencatat ENTER (sebelum orig) + RET.
+// ENTER yang tidak diikuti RET = fungsi itu (dan Multithreaded di dalamnya)
+// yang macet. Urutan argumen:
+//   Secure    : (this, bool enable, uint32_t mask, IGHwCsType type)
+//   Interrupt : (this, bool enable, uint32_t mask)
+//   Bool      : (this, bool enable) -> mask selalu 7 (tail-jmp ke Ebj)
+// ------------------------------------------------------------
+uint64_t GLKGfx::wrapSafeForceWakeSecure(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                         uint64_t a5, uint64_t a6) {
+    ++sfwSecureCount;
+    uint64_t ra = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+    uint64_t off = 0;
+    bool inSkl = glkSfwOffset(ra, &off);
+    bool want = (sfwSecureCount <= 32) || (sfwSecureCount % 64 == 0);
+    if (want && sfwSecureCount <= kSfwOtherCap) {
+        if (inSkl)
+            GLKKLOG("outer", "GLKGfx: SFWS[#%u] en=%llu m=0x%llx type=0x%llx ra=0x%llx off=0x%llx el=%llu",
+                    sfwSecureCount, a2, a3, a4, ra, off, (unsigned long long)glkElapsedMs());
+        else
+            GLKKLOG("outer", "GLKGfx: SFWS[#%u] en=%llu m=0x%llx type=0x%llx ra=0x%llx off=NA el=%llu",
+                    sfwSecureCount, a2, a3, a4, ra, (unsigned long long)glkElapsedMs());
+    }
+
+    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    Fn orig = reinterpret_cast<Fn>(orgSafeForceWakeSecure);
+    uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+
+    if (a2 != 0 && sfwSecureRetCount < 32) {
+        ++sfwSecureRetCount;
+        GLKKLOG("outer", "GLKGfx: SFWS[#%u] RET=0x%llx", sfwSecureCount, ret);
+    }
+    return ret;
+}
+
+uint64_t GLKGfx::wrapSafeForceWakeInterrupt(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                            uint64_t a5, uint64_t a6) {
+    ++sfwIntCount;
+    uint64_t ra = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+    uint64_t off = 0;
+    bool inSkl = glkSfwOffset(ra, &off);
+    bool want = (sfwIntCount <= 32) || (sfwIntCount % 64 == 0);
+    if (want && sfwIntCount <= kSfwOtherCap) {
+        if (inSkl)
+            GLKKLOG("outer", "GLKGfx: SFWI[#%u] en=%llu m=0x%llx ra=0x%llx off=0x%llx el=%llu",
+                    sfwIntCount, a2, a3, ra, off, (unsigned long long)glkElapsedMs());
+        else
+            GLKKLOG("outer", "GLKGfx: SFWI[#%u] en=%llu m=0x%llx ra=0x%llx off=NA el=%llu",
+                    sfwIntCount, a2, a3, ra, (unsigned long long)glkElapsedMs());
+    }
+
+    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    Fn orig = reinterpret_cast<Fn>(orgSafeForceWakeInterrupt);
+    uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+
+    if (a2 != 0 && sfwIntRetCount < 32) {
+        ++sfwIntRetCount;
+        GLKKLOG("outer", "GLKGfx: SFWI[#%u] RET=0x%llx", sfwIntCount, ret);
+    }
+    return ret;
+}
+
+uint64_t GLKGfx::wrapSafeForceWakeBool(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                       uint64_t a5, uint64_t a6) {
+    ++sfwBoolCount;
+    uint64_t ra = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+    uint64_t off = 0;
+    bool inSkl = glkSfwOffset(ra, &off);
+    bool want = (sfwBoolCount <= 32) || (sfwBoolCount % 64 == 0);
+    if (want && sfwBoolCount <= kSfwOtherCap) {
+        if (inSkl)
+            GLKKLOG("outer", "GLKGfx: SFWB[#%u] en=%llu m=0x7(fixed) ra=0x%llx off=0x%llx el=%llu",
+                    sfwBoolCount, a2, ra, off, (unsigned long long)glkElapsedMs());
+        else
+            GLKKLOG("outer", "GLKGfx: SFWB[#%u] en=%llu m=0x7(fixed) ra=0x%llx off=NA el=%llu",
+                    sfwBoolCount, a2, ra, (unsigned long long)glkElapsedMs());
+    }
+
+    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    Fn orig = reinterpret_cast<Fn>(orgSafeForceWakeBool);
+    uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+
+    if (a2 != 0 && sfwBoolRetCount < 32) {
+        ++sfwBoolRetCount;
+        GLKKLOG("outer", "GLKGfx: SFWB[#%u] RET=0x%llx", sfwBoolCount, ret);
     }
     return ret;
 }
