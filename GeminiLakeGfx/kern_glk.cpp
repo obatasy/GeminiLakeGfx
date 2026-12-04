@@ -1468,9 +1468,10 @@ uint64_t GLKGfx::wrapSafeForceWakeBool(uint64_t a1, uint64_t a2, uint64_t a3, ui
 // Tahap A5: observer jalur submit/eksekusi (stub no-op) + ring-enable.
 // Stub dtHook* disasm (0x3e5de-0x3e632): 55 48 89 e5 5d c3 =
 //   push rbp; mov rbp,rsp; pop rbp; ret  -> benar-benar no-op.
-// Karena no-op, wrapper mencatat lalu return 0 TANPA memanggil trampoline.
-// Ini menghindari ABI 7-argumen (arg ke-7 ada di stack) dan dijamin tidak
-// mengubah perilaku. logRingSetEnabled (fungsi NYATA) tetap lewat trampoline.
+// Wrapper mencatat lalu memanggil trampoline Lilu (salinan 5 byte prolog stub
+// + lompat ke byte ret) dan mengembalikan nilainya, sesuai pola wrapper lain.
+// Trampoline stub tidak membaca argumen sama sekali, jadi aman walau stub
+// 7-argumen (arg ke-7 di stack) dipanggil lewat wrapper 6-argumen.
 // ------------------------------------------------------------
 static void a5Log(const char *tag, uint32_t n, uint64_t a1, uint64_t a2,
                   uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
@@ -1481,74 +1482,84 @@ static void a5Log(const char *tag, uint32_t n, uint64_t a1, uint64_t a2,
             tag, n, a1, a2, a3, a4, a5, a6, (unsigned long long)glkElapsedMs());
 }
 
+// Tahap A5: panggil trampoline asli (pola wrapper standar). Untuk stub dtHook*
+// trampoline = salinan prolog no-op + lompat ke byte ret, jadi tidak membaca
+// argumen dan tidak mungkin rekursi ke wrapper.
+static uint64_t a5CallOrg(mach_vm_address_t org, uint64_t a1, uint64_t a2,
+                          uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
+    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    Fn orig = reinterpret_cast<Fn>(org);
+    return orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+}
+
 uint64_t GLKGfx::wrapDtSubmitToRing(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                     uint64_t a5, uint64_t a6) {
     ++gA5SubToRing;
     a5Log("SUBRING", gA5SubToRing, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return a5CallOrg(orgDtSubmitToRing, a1, a2, a3, a4, a5, a6);
 }
 
 uint64_t GLKGfx::wrapDtSubmitBatch(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                    uint64_t a5, uint64_t a6) {
     ++gA5SubBatch;
     a5Log("SUBBATCH", gA5SubBatch, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return a5CallOrg(orgDtSubmitBatch, a1, a2, a3, a4, a5, a6);
 }
 
 uint64_t GLKGfx::wrapDtWriteStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                   uint64_t a5, uint64_t a6) {
     ++gA5WriteStamp;
     a5Log("WRITESTAMP", gA5WriteStamp, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return a5CallOrg(orgDtWriteStamp, a1, a2, a3, a4, a5, a6);
 }
 
 uint64_t GLKGfx::wrapDtBeginExec(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6) {
     ++gA5BeginExec;
     a5Log("BEGINEXEC", gA5BeginExec, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return a5CallOrg(orgDtBeginExec, a1, a2, a3, a4, a5, a6);
 }
 
 uint64_t GLKGfx::wrapDtEndExec(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                uint64_t a5, uint64_t a6) {
     ++gA5EndExec;
     a5Log("ENDEXEC", gA5EndExec, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return a5CallOrg(orgDtEndExec, a1, a2, a3, a4, a5, a6);
 }
 
 uint64_t GLKGfx::wrapDtComplete(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                 uint64_t a5, uint64_t a6) {
     ++gA5Complete;
     a5Log("COMPLETE", gA5Complete, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return a5CallOrg(orgDtComplete, a1, a2, a3, a4, a5, a6);
 }
 
 uint64_t GLKGfx::wrapDtPrepQ(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                              uint64_t a5, uint64_t a6) {
     ++gA5PrepQ;
     a5Log("PREPQ", gA5PrepQ, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return a5CallOrg(orgDtPrepQ, a1, a2, a3, a4, a5, a6);
 }
 
 uint64_t GLKGfx::wrapDtSubmitQ(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                uint64_t a5, uint64_t a6) {
     ++gA5SubmitQ;
     a5Log("SUBMITQ", gA5SubmitQ, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return a5CallOrg(orgDtSubmitQ, a1, a2, a3, a4, a5, a6);
 }
 
 uint64_t GLKGfx::wrapDtSwCtxCreate(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                    uint64_t a5, uint64_t a6) {
     ++gA5SwCtxCreate;
     a5Log("SWCTXCREATE", gA5SwCtxCreate, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return a5CallOrg(orgDtSwCtxCreate, a1, a2, a3, a4, a5, a6);
 }
 
 uint64_t GLKGfx::wrapDtSwCtxDestroy(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                     uint64_t a5, uint64_t a6) {
     ++gA5SwCtxDestroy;
     a5Log("SWCTXDESTROY", gA5SwCtxDestroy, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return a5CallOrg(orgDtSwCtxDestroy, a1, a2, a3, a4, a5, a6);
 }
 
 uint64_t GLKGfx::wrapLogRingSetEnabled(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -1556,9 +1567,7 @@ uint64_t GLKGfx::wrapLogRingSetEnabled(uint64_t a1, uint64_t a2, uint64_t a3, ui
     if (a2 != 0) ++gA5RingEn; else ++gA5RingDis;
     a5Log(a2 ? "RING-EN" : "RING-DIS", a2 ? gA5RingEn : gA5RingDis,
           a1, a2, a3, a4, a5, a6);
-    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-    Fn orig = reinterpret_cast<Fn>(orgLogRingSetEnabled);
-    return orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+    return a5CallOrg(orgLogRingSetEnabled, a1, a2, a3, a4, a5, a6);
 }
 
 // Tahap D: guard NULL.
