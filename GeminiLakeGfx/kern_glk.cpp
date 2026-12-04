@@ -73,6 +73,15 @@
 //          FAKTA LC_SYMTAB: Secure=0x14FE8, Interrupt=0x14FA2, Bool=0x14FD8;
 //          call langsung ke Multithreaded 0x14C74 di 0xFA22, 0x1504B/0x1505F,
 //          dan tail-jmp 0x14FD3.
+// Tahap A3: log A2 membuktikan #17 (en=1 mask=0x7 type=1) masuk lewat
+//          SafeForceWakeEbj (off=0xFA27) lalu tidak kembali. Disassembly
+//          Multithreaded 0x14C74 menunjukkan ia menulis request 0x20002 ke
+//          0xA278/0xA270/0xA188 lalu polling ACK 0xD84/0xD88/0x130044 untuk
+//          bit 1 (i915_reg.h: FORCEWAKE_*/FORCEWAKE_ACK_*_GEN9). A3 menambah:
+//          (a) laporan status route DITUNDA sampai ForceWakeMT pertama, karena
+//              baris init A2 tidak tertangkap unified log (logd belum siap),
+//          (b) snapshot MMIO tepat SEBELUM #15/#16/#17 supaya domain yang
+//              ACK-nya tidak pernah set terlihat langsung. Tetap observe-only.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -235,6 +244,18 @@ static uint32_t sfwBoolCount = 0;
 static uint32_t sfwBoolRetCount = 0;
 static constexpr uint32_t kSfwOtherCap = 96;
 static uint32_t guCLoadCallCount = 0;
+
+// Tahap A3: status route disimpan saat init lalu dicetak pada ForceWakeMT
+// pertama, karena baris init A2 tidak tertangkap unified log (logd belum siap
+// saat processKext jalan). Bitmask memakai urutan array `requests` di processKext.
+static bool     gA3RouteAttempted = false;
+static bool     gA3RouteOk        = false;
+static int      gA3RouteErr       = 0;
+static uint32_t gA3RouteReqCount  = 0;
+static uint32_t gA3RouteMask      = 0;
+static bool     gA3RouteReported  = false;
+// Tahap A3: snapshot sekali untuk #15, #16, #17 (indeks 0..2).
+static bool     gA3FwSnapped[3]   = { false, false, false };
 
 // Tahap D: dibaca sekali saat init() dari boot-arg -glktrace
 static bool glkTrace = false;
@@ -504,6 +525,16 @@ static const char * const kSymStatsTracker  = "__ZN18IGHwCsStatsTracker15withAcc
 static const char * const kSymIrqBridge     = "__ZN17IGInterruptBridge21requestEnableCallbackEP8OSObjectPFvS1_zE";
 static const char * const kSymPeriodicTimer = "__ZN11IGScheduler33enablePeriodicEventTimerInterruptEP22IOInterruptEventSource";
 
+// Tahap A3: urutan nama HARUS sama dengan array `requests` di processKext,
+// supaya bitmask instalasi bisa dipetakan kembali ke simbol yang gagal.
+static const char * const kA3ReqNames[19] = {
+    kSymCSInit, kSymGuCInit, kSymRingInit, kSymGuCLoadBin,
+    kSymSafeWrite32, kSymSafeRead32, kSymForceWakeMT, kSymSafeForceWake,
+    kSymLastCtxRunTime, kSymCSBaseInit, kSymHwStatusPage, kSymSharedBufVA,
+    kSymSpinLock, kSymStatsTracker, kSymIrqBridge, kSymPeriodicTimer,
+    kSymSafeForceWakeInterrupt, kSymSafeForceWakeBool, kSymSafeForceWakeSecure
+};
+
 // KextInfo untuk AppleIntelSKLGraphics (file-scope, pola WhateverGreen — ASUMSI)
 static const char *pathSKL = "/System/Library/Extensions/AppleIntelSKLGraphics.kext/Contents/MacOS/AppleIntelSKLGraphics";
 static KernelPatcher::KextInfo kextSKL {
@@ -605,8 +636,39 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
 
     // routeMultipleLong = long jump (safe untuk kernel text)
     bool ok = patcher.routeMultipleLong(index, requests, arrsize(requests), address, size);
+
+    // Tahap A3: rekam status route SEKARANG, cetak nanti pada ForceWakeMT
+    // pertama (saat logd sudah aktif). Bitmask memakai urutan `requests`.
+    KernelPatcher::Error err = patcher.getError();
+    gA3RouteAttempted = true;
+    gA3RouteOk        = ok;
+    gA3RouteErr       = ok ? 0 : (int)err;
+    gA3RouteReqCount  = (uint32_t)arrsize(requests);
+    {
+        uint32_t m = 0;
+        if (orgCSInit)                 m |= 1u << 0;
+        if (orgGuCInit)                m |= 1u << 1;
+        if (orgRingInit)               m |= 1u << 2;
+        if (orgGuCLoadBin)             m |= 1u << 3;
+        if (orgSafeWrite32)            m |= 1u << 4;
+        if (orgSafeRead32)             m |= 1u << 5;
+        if (orgForceWakeMT)            m |= 1u << 6;
+        if (orgSafeForceWake)          m |= 1u << 7;
+        if (orgLastCtxRunTime)         m |= 1u << 8;
+        if (orgCSBaseInit)             m |= 1u << 9;
+        if (orgHwStatusPage)           m |= 1u << 10;
+        if (orgSharedBufVA)            m |= 1u << 11;
+        if (orgSpinLock)               m |= 1u << 12;
+        if (orgStatsTracker)           m |= 1u << 13;
+        if (orgIrqBridge)              m |= 1u << 14;
+        if (orgPeriodicTimer)          m |= 1u << 15;
+        if (orgSafeForceWakeInterrupt) m |= 1u << 16;
+        if (orgSafeForceWakeBool)      m |= 1u << 17;
+        if (orgSafeForceWakeSecure)    m |= 1u << 18;
+        gA3RouteMask = m;
+    }
+
     if (!ok) {
-        KernelPatcher::Error err = patcher.getError();
         // Tahap A2: kprintf (bukan SYSLOG) supaya tetap tersimpan kalau boot
         // hang di-reset paksa. Cetak trampoline yang paling relevan untuk
         // membuktikan apakah hook terpasang sebagian atau tidak sama sekali.
@@ -794,6 +856,47 @@ uint64_t GLKGfx::wrapSafeRead32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     return ret;
 }
 
+// Tahap A3: snapshot register forcewake SEBELUM Multithreaded dipanggil.
+// Offset request/ACK diambil dari disassembly SafeForceWakeMultithreaded
+// (0x14C74): driver menulis 0xA278/0xA270/0xA188 lalu membaca 0xD84/0xD88/
+// 0x130044. Nama register mengikuti i915_reg.h:
+//   FORCEWAKE_RENDER_GEN9=0xA278, FORCEWAKE_MEDIA_GEN9=0xA270,
+//   FORCEWAKE_BLITTER_GEN9=0xA188,
+//   FORCEWAKE_ACK_RENDER_GEN9=0xD84, FORCEWAKE_ACK_MEDIA_GEN9=0xD88,
+//   FORCEWAKE_ACK_BLITTER_GEN9=0x130044.
+// Hanya read; tidak menulis dan tidak mengubah state driver.
+static void glkA3FwSnapshot(uint32_t n, uint64_t thisPtr, uint64_t en,
+                            uint64_t mask, uint64_t type) {
+    uint64_t base = gMmioBase;
+    if (base < 0xffff000000000000ULL && thisPtr >= 0xffff000000000000ULL)
+        base = *reinterpret_cast<volatile uint64_t *>(thisPtr + 0x11a8);
+
+    uint32_t bit  = 1u << (uint32_t)(type & 31);
+    uint32_t want = (en != 0) ? bit : 0;
+
+    if (base < 0xffff000000000000ULL) {
+        GLKKLOG("fwake", "GLKGfx: A3SNAP #%u en=%llu m=0x%llx type=%llu mmio=invalid",
+                n, en, mask, type);
+        return;
+    }
+
+    uint32_t reqR = *reinterpret_cast<volatile uint32_t *>(base + 0xA278);
+    uint32_t reqM = *reinterpret_cast<volatile uint32_t *>(base + 0xA270);
+    uint32_t reqB = *reinterpret_cast<volatile uint32_t *>(base + 0xA188);
+    uint32_t ackR = *reinterpret_cast<volatile uint32_t *>(base + 0xD84);
+    uint32_t ackM = *reinterpret_cast<volatile uint32_t *>(base + 0xD88);
+    uint32_t ackB = *reinterpret_cast<volatile uint32_t *>(base + 0x130044);
+
+    GLKKLOG("fwake", "GLKGfx: A3SNAP #%u en=%llu m=0x%llx type=%llu want=0x%x",
+            n, en, mask, type, want);
+    GLKKLOG("fwake", "GLKGfx:   req R=0x%x M=0x%x B=0x%x", reqR, reqM, reqB);
+    GLKKLOG("fwake", "GLKGfx:   ack R=0x%x M=0x%x B=0x%x match(R=%u M=%u B=%u)",
+            ackR, ackM, ackB,
+            ((ackR & bit) == want) ? 1u : 0u,
+            ((ackM & bit) == want) ? 1u : 0u,
+            ((ackB & bit) == want) ? 1u : 0u);
+}
+
 // Tahap E/F/G/H: forcewake.
 //   a1 = this, a2 = enable(bool), a3 = mask1, a4 = mask2 (symbol Ebjj).
 //   NILAI BALIK = pointer (base MMIO [this+0x11a8] di RAX), BUKAN bool. Low byte
@@ -811,6 +914,19 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
                                  uint64_t a5, uint64_t a6) {
     ++fwCallCount;
     bool wantLog = (fwCallCount <= 10);
+
+    // Tahap A3: laporan status route ditunda sampai panggilan pertama yang
+    // PASTI tertangkap log. Baris init A2 hilang karena logd belum siap saat
+    // processKext jalan. Cetak sekali saja.
+    if (!gA3RouteReported && gA3RouteAttempted) {
+        gA3RouteReported = true;
+        GLKKLOG("init", "GLKGfx: A3ROUTE ok=%d err=%d reqs=%u installed=0x%05x",
+                gA3RouteOk ? 1 : 0, gA3RouteErr, gA3RouteReqCount, gA3RouteMask);
+        for (uint32_t i = 0; i < gA3RouteReqCount && i < 19; ++i) {
+            if (!(gA3RouteMask & (1u << i)))
+                GLKKLOG("init", "GLKGfx: A3MISS idx=%u sym=%s", i, kA3ReqNames[i]);
+        }
+    }
 
     // Tahap A2: RA0 di sini adalah pemanggil LANGSUNG Multithreaded di dalam
     // driver. Dari disassembly, nilai yang mungkin:
@@ -834,6 +950,18 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         else
             GLKKLOG("hook", "GLKGfx: [#%u] ForceWakeMT #%u PRE this=0x%llx en=%llu mask1=0x%llx mask2=0x%llx ra=0x%llx off=NA el=%llu ms",
                     nextSeq(), fwCallCount, a1, a2, a3, a4, ra, (unsigned long long)glkElapsedMs());
+    }
+
+    // Tahap A3: snapshot MMIO tepat SEBELUM #15/#16/#17. #17 adalah panggilan
+    // terakhir yang masuk di log A2 (en=1, m=0x7, type=1) dan tidak kembali.
+    // Nilai ACK di sini menunjukkan domain mana yang belum "match" sehingga
+    // loop polling di Multithreaded akan berputar.
+    if (fwCallCount >= 15 && fwCallCount <= 17) {
+        uint32_t si = (uint32_t)(fwCallCount - 15);
+        if (!gA3FwSnapped[si]) {
+            gA3FwSnapped[si] = true;
+            glkA3FwSnapshot((uint32_t)fwCallCount, a1, a2, a3, a4);
+        }
     }
 
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
