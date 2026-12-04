@@ -89,6 +89,20 @@
 //          (b) refcount this+0x11f0/0x11f4/0x11f8 di #17, (c) counter
 //          CSInit/GuCInit/RingInit/GuCLoadBin dicetak di #17 PRE untuk mengganti
 //          26 baris HOOK/RET yang di-drop kprintf di celah #16 -> #17.
+// Tahap A5: log A4 (kernel window) membuktikan hang BUKAN di forcewake: #17
+//          kembali (ack 0x2), lalu GPU tidak pernah mengeksekusi submit pertama
+//          (waitForStamp stamp 3, gpu_stamp=0), ring "NOT enabled", RING_CTRL=0,
+//          dan recovery membaca 0x20a8 -> 0xffffffff. A4 hanya melihat 1
+//          SafeRead/Write (jalur recovery), jadi fase submit buta. Driver punya
+//          14 stub debug bawaan dtHook* (no-op, 0x3e5de-0x3e632) yang dipanggil
+//          di titik submit/eksekusi/stamp. A5 meng-hook stub itu +
+//          IGScheduler4::logRingSetEnabled untuk memetakan jalur submit tanpa
+//          mengubah perilaku. Counter per-fungsi dicetak di HANG DUMP (A5CNT),
+//          dan log init dipisah per-fungsi (RingInit setelah #17 kini terlihat).
+//          Route memakai routeMultipleShort (E9 rel32, 5 byte): pool address
+//          slot __TEXT SKL hanya 23 dan A3 sudah memakai 19, sedangkan
+//          routeMultipleLong akan jatuh ke patch inline 14 byte yang menimpa
+//          stub 6 byte berdempetan. Short tidak memakai slot dan aman.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -154,6 +168,19 @@ private:
     static mach_vm_address_t orgIrqBridge;
     static mach_vm_address_t orgPeriodicTimer;
 
+    // Tahap A5: stub debug driver (no-op) + logRingSetEnabled (fungsi nyata).
+    static mach_vm_address_t orgDtSubmitToRing;
+    static mach_vm_address_t orgDtSubmitBatch;
+    static mach_vm_address_t orgDtWriteStamp;
+    static mach_vm_address_t orgDtBeginExec;
+    static mach_vm_address_t orgDtEndExec;
+    static mach_vm_address_t orgDtComplete;
+    static mach_vm_address_t orgDtPrepQ;
+    static mach_vm_address_t orgDtSubmitQ;
+    static mach_vm_address_t orgDtSwCtxCreate;
+    static mach_vm_address_t orgDtSwCtxDestroy;
+    static mach_vm_address_t orgLogRingSetEnabled;
+
     static uint64_t wrapCSBaseInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                    uint64_t a5, uint64_t a6);
     static uint64_t wrapHwStatusPage(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -168,6 +195,30 @@ private:
                                   uint64_t a5, uint64_t a6);
     static uint64_t wrapPeriodicTimer(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                       uint64_t a5, uint64_t a6);
+
+    // Tahap A5: observer jalur submit/eksekusi/ring-enable.
+    static uint64_t wrapDtSubmitToRing(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                       uint64_t a5, uint64_t a6);
+    static uint64_t wrapDtSubmitBatch(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                      uint64_t a5, uint64_t a6);
+    static uint64_t wrapDtWriteStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                     uint64_t a5, uint64_t a6);
+    static uint64_t wrapDtBeginExec(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                    uint64_t a5, uint64_t a6);
+    static uint64_t wrapDtEndExec(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                  uint64_t a5, uint64_t a6);
+    static uint64_t wrapDtComplete(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                   uint64_t a5, uint64_t a6);
+    static uint64_t wrapDtPrepQ(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                uint64_t a5, uint64_t a6);
+    static uint64_t wrapDtSubmitQ(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                  uint64_t a5, uint64_t a6);
+    static uint64_t wrapDtSwCtxCreate(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                      uint64_t a5, uint64_t a6);
+    static uint64_t wrapDtSwCtxDestroy(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                       uint64_t a5, uint64_t a6);
+    static uint64_t wrapLogRingSetEnabled(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                          uint64_t a5, uint64_t a6);
 
     // Generic wrappers: teruskan hingga 6 argumen (System V AMD64: RDI, RSI, RDX, RCX, R8, R9)
     // Kembalikan uint64_t untuk preserve register RAX apa adanya.
@@ -230,6 +281,17 @@ mach_vm_address_t GLKGfx::orgSpinLock = 0;
 mach_vm_address_t GLKGfx::orgStatsTracker = 0;
 mach_vm_address_t GLKGfx::orgIrqBridge = 0;
 mach_vm_address_t GLKGfx::orgPeriodicTimer = 0;
+mach_vm_address_t GLKGfx::orgDtSubmitToRing    = 0;
+mach_vm_address_t GLKGfx::orgDtSubmitBatch     = 0;
+mach_vm_address_t GLKGfx::orgDtWriteStamp      = 0;
+mach_vm_address_t GLKGfx::orgDtBeginExec       = 0;
+mach_vm_address_t GLKGfx::orgDtEndExec         = 0;
+mach_vm_address_t GLKGfx::orgDtComplete        = 0;
+mach_vm_address_t GLKGfx::orgDtPrepQ           = 0;
+mach_vm_address_t GLKGfx::orgDtSubmitQ         = 0;
+mach_vm_address_t GLKGfx::orgDtSwCtxCreate     = 0;
+mach_vm_address_t GLKGfx::orgDtSwCtxDestroy    = 0;
+mach_vm_address_t GLKGfx::orgLogRingSetEnabled = 0;
 
 // Tahap A: base load AppleIntelSKLGraphics. RA0 dari wrapper SafeForceWake
 // dikurangi base ini menjadi offset di dalam binary, sehingga call site luar
@@ -260,6 +322,29 @@ static uint32_t gA4GuCInitCalls  = 0;
 static uint32_t gA4RingInitCalls = 0;
 static uint32_t gA4GuCLoadCalls  = 0;
 static bool     gA4Post17Done    = false;
+
+// Tahap A5: jalur submit/eksekusi/ring-enable. Stub dtHook* di driver adalah
+// no-op (disasm 0x3e5de-0x3e632: push rbp; mov rbp,rsp; pop rbp; ret), jadi
+// wrapper TIDAK memanggil trampoline (aman untuk fungsi 7-argumen dan dijamin
+// tidak mengubah perilaku). logRingSetEnabled adalah fungsi NYATA -> trampoline.
+static uint32_t gA5SubToRing  = 0;
+static uint32_t gA5SubBatch   = 0;
+static uint32_t gA5WriteStamp = 0;
+static uint32_t gA5BeginExec  = 0;
+static uint32_t gA5EndExec    = 0;
+static uint32_t gA5Complete   = 0;
+static uint32_t gA5PrepQ      = 0;
+static uint32_t gA5SubmitQ    = 0;
+static uint32_t gA5SwCtxCreate  = 0;
+static uint32_t gA5SwCtxDestroy = 0;
+static uint32_t gA5RingEn     = 0;
+static uint32_t gA5RingDis    = 0;
+static uint32_t gA5LogTotal   = 0;
+static const uint32_t kA5PerFnCap    = 10;
+static const uint32_t kA5LogTotalCap = 100;
+static bool     gA5RouteOk        = false;
+static uint32_t gA5RouteMask      = 0;
+static uint32_t gA5RouteReqCount  = 0;
 
 // Tahap A3: status route disimpan saat init lalu dicetak pada ForceWakeMT
 // pertama, karena baris init A2 tidak tertangkap unified log (logd belum siap
@@ -513,6 +598,21 @@ static const char * const kSymSafeForceWakeSecure    = "__ZN16IntelAccelerator19
 static const char * const kSymSafeForceWakeInterrupt = "__ZN16IntelAccelerator22SafeForceWakeInterruptEbj";          // FOUND
 static const char * const kSymSafeForceWakeBool      = "__ZN16IntelAccelerator13SafeForceWakeEb";                    // FOUND
 
+// Tahap A5: stub debug bawaan driver AppleIntelSKLGraphics. Semua terdefinisi
+// di LC_SYMTAB dan berupa no-op 6 byte (disasm: 55 48 89 e5 5d c3). Alamat:
+//   0x3e5de-0x3e632. Nama diambil persis dari string table binary 18.0.8.
+static const char * const kSymDtSubmitToRing   = "__Z18dtHookSubmitToRingxjij";            // 0x3e608
+static const char * const kSymDtSubmitBatch    = "__Z23dtHookSubmitBatchBufferxjij";       // 0x3e602
+static const char * const kSymDtWriteStamp     = "__Z16dtHookWriteStampxjij";              // 0x3e5fc
+static const char * const kSymDtBeginExec      = "__Z20dtHookBeginExecOnGPUyxjij";         // 0x3e626
+static const char * const kSymDtEndExec        = "__Z18dtHookEndExecOnGPUyxjij";           // 0x3e62c
+static const char * const kSymDtComplete       = "__Z21dtHookCompleteExecutejij";          // 0x3e60e
+static const char * const kSymDtPrepQ          = "__Z21dtHookPrepareQueueKMDxjjij";        // 0x3e5f0
+static const char * const kSymDtSubmitQ        = "__Z20dtHookSubmitQueueKMDxjjijyy";       // 0x3e5f6
+static const char * const kSymDtSwCtxCreate    = "__Z19dtHookSwCtxCreationxj";             // 0x3e5e4
+static const char * const kSymDtSwCtxDestroy   = "__Z18dtHookSwCtxDestroyxj";              // 0x3e5ea
+static const char * const kSymLogRingSetEnabled = "__ZN12IGScheduler417logRingSetEnabledEb"; // 0x6e32
+
 // Tahap D — null-guard. Diverifikasi dari strtab DAN dari backtrace panic:
 // panic 2026-12-01 07:47, RIP = kext_base + 0x22970 (fungsi + 0x4), CR2 = 0x70, RDI = 0
 //   IGScheduler5::verifyThrottling + 0xd4  ->  rdi = [scheduler+0xca0]
@@ -549,6 +649,13 @@ static const char * const kA3ReqNames[19] = {
     kSymLastCtxRunTime, kSymCSBaseInit, kSymHwStatusPage, kSymSharedBufVA,
     kSymSpinLock, kSymStatsTracker, kSymIrqBridge, kSymPeriodicTimer,
     kSymSafeForceWakeInterrupt, kSymSafeForceWakeBool, kSymSafeForceWakeSecure
+};
+
+// Tahap A5: urutan HARUS sama dengan array a5reqs di processKext.
+static const char * const kA5ReqNames[11] = {
+    kSymDtSubmitToRing, kSymDtSubmitBatch, kSymDtWriteStamp, kSymDtBeginExec,
+    kSymDtEndExec, kSymDtComplete, kSymDtPrepQ, kSymDtSubmitQ,
+    kSymDtSwCtxCreate, kSymDtSwCtxDestroy, kSymLogRingSetEnabled
 };
 
 // KextInfo untuk AppleIntelSKLGraphics (file-scope, pola WhateverGreen — ASUMSI)
@@ -723,6 +830,53 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
                    "HwStatusPage, SharedBufVA, SpinLock, StatsTracker, IrqBridge, PeriodicTimer, "
                    "SafeForceWakeInterrupt, SafeForceWakeBool, SafeForceWakeSecure)");
 
+    // Tahap A5: route stub submit/eksekusi secara TERPISAH. Kalau gagal, kext
+    // tetap jalan dengan 19 hook lama (JANGAN return false). Statusnya dilaporkan
+    // bersama A3ROUTE saat ForceWakeMT pertama.
+    //
+    // WAJIB routeMultipleShort (BUKAN Long). FAKTA dari binary SKL 18.0.8:
+    // celah "address slot" __TEXT hanya 0xbc byte = 23 slot (load commands
+    // 0x5d0, __text mulai 0x6ac). A3 sudah memakai sampai 19 slot. Long akan
+    // kehabisan slot lalu jatuh ke patch inline 14 byte (LongJump =
+    // 6 + sizeof(uintptr_t)); stub dtHook* hanya 6 byte dan berdempetan tiap
+    // 6 byte, sehingga patch 14 byte pasti menimpa stub tetangga.
+    // Short menulis E9 rel32 = 5 byte: byte ke-6 stub tidak tersentuh dan tidak
+    // dieksekusi karena jump di byte 0. Tidak memakai slot sama sekali. Kalau
+    // jarak kext > +-2GB, routeMultipleShort gagal bersih tanpa patch parsial
+    // yang berbahaya (dan kext tetap jalan).
+    KernelPatcher::RouteRequest a5reqs[] = {
+        { kSymDtSubmitToRing, reinterpret_cast<mach_vm_address_t>(wrapDtSubmitToRing), orgDtSubmitToRing },
+        { kSymDtSubmitBatch,  reinterpret_cast<mach_vm_address_t>(wrapDtSubmitBatch),  orgDtSubmitBatch  },
+        { kSymDtWriteStamp,   reinterpret_cast<mach_vm_address_t>(wrapDtWriteStamp),   orgDtWriteStamp   },
+        { kSymDtBeginExec,    reinterpret_cast<mach_vm_address_t>(wrapDtBeginExec),    orgDtBeginExec    },
+        { kSymDtEndExec,      reinterpret_cast<mach_vm_address_t>(wrapDtEndExec),      orgDtEndExec      },
+        { kSymDtComplete,     reinterpret_cast<mach_vm_address_t>(wrapDtComplete),     orgDtComplete     },
+        { kSymDtPrepQ,        reinterpret_cast<mach_vm_address_t>(wrapDtPrepQ),        orgDtPrepQ        },
+        { kSymDtSubmitQ,      reinterpret_cast<mach_vm_address_t>(wrapDtSubmitQ),      orgDtSubmitQ      },
+        { kSymDtSwCtxCreate,  reinterpret_cast<mach_vm_address_t>(wrapDtSwCtxCreate),  orgDtSwCtxCreate  },
+        { kSymDtSwCtxDestroy, reinterpret_cast<mach_vm_address_t>(wrapDtSwCtxDestroy), orgDtSwCtxDestroy },
+        { kSymLogRingSetEnabled, reinterpret_cast<mach_vm_address_t>(wrapLogRingSetEnabled), orgLogRingSetEnabled },
+    };
+    bool okA5 = patcher.routeMultipleShort(index, a5reqs, arrsize(a5reqs), address, size);
+    gA5RouteOk       = okA5;
+    gA5RouteReqCount = (uint32_t)arrsize(a5reqs);
+    {
+        uint32_t m = 0;
+        for (size_t i = 0; i < arrsize(a5reqs); ++i)
+            if (a5reqs[i].org && *a5reqs[i].org) m |= 1u << i;
+        gA5RouteMask = m;
+    }
+    if (!okA5) {
+        GLKKLOG("init", "GLKGfx: A5 short route failed error=%d installed=0x%08x",
+                (int)patcher.getError(), gA5RouteMask);
+        for (size_t i = 0; i < arrsize(a5reqs); ++i)
+            if (a5reqs[i].org && !*a5reqs[i].org)
+                GLKKLOG("init", "GLKGfx: A5 symbol not found: %s", kA5ReqNames[i]);
+        patcher.clearError();
+    } else {
+        GLKKLOG("init", "GLKGfx: A5 routed 11 symbols (short) installed=0x%08x", gA5RouteMask);
+    }
+
     // Tahap A: buat thread dump lebih awal. Init plugin sudah mencobanya;
     // pemanggilan ini hanya jaring pengaman kalau percobaan itu gagal.
     // thisPtr=0 karena thread hanya mencetak log/cache (tidak lagi membaca MMIO).
@@ -738,13 +892,30 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
 // Tahap B: HANYA LOG, tidak modifikasi argumen/return
 // Tahap C: wrapGuCLoadBin bisa memotong rantai load firmware
 // ============================================================
+
+// Tahap A5: log init per-fungsi dengan counter SENDIRI (bukan hookCallCount
+// global yang cap 6). Memperbaiki bug A4: RingInit yang dipanggil SETELAH #17
+// tidak pernah tercetak karena kuota global sudah habis.
+static void a5LogInit(const char *name, uint32_t n, bool enter,
+                      uint64_t thisPtr, uint64_t ret) {
+    if (!glkRingTimer || n > 8) return;
+    if (enter)
+        GLKKLOG("a5", "GLKGfx: A5INIT %s ENTER #%u this=0x%llx el=%llu ms",
+                name, n, thisPtr, (unsigned long long)glkElapsedMs());
+    else
+        GLKKLOG("a5", "GLKGfx: A5INIT %s LEAVE #%u this=0x%llx ret=0x%llx el=%llu ms",
+                name, n, thisPtr, ret, (unsigned long long)glkElapsedMs());
+}
+
 uint64_t GLKGfx::wrapCSInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                             uint64_t a5, uint64_t a6) {
     ++gA4CsInitCalls;
+    a5LogInit("CSInit", gA4CsInitCalls, true, a1, 0);
     logHook("CSInit", a1, orgCSInit);
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgCSInit);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+    a5LogInit("CSInit", gA4CsInitCalls, false, a1, ret);
     logRet("CSInit", a1, ret);
     return ret;
 }
@@ -752,10 +923,12 @@ uint64_t GLKGfx::wrapCSInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 uint64_t GLKGfx::wrapGuCInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                              uint64_t a5, uint64_t a6) {
     ++gA4GuCInitCalls;
+    a5LogInit("GuCInit", gA4GuCInitCalls, true, a1, 0);
     logHook("GuCInit", a1, orgGuCInit);
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgGuCInit);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+    a5LogInit("GuCInit", gA4GuCInitCalls, false, a1, ret);
     logRet("GuCInit", a1, ret);
     return ret;
 }
@@ -763,10 +936,12 @@ uint64_t GLKGfx::wrapGuCInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 uint64_t GLKGfx::wrapRingInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                               uint64_t a5, uint64_t a6) {
     ++gA4RingInitCalls;
+    a5LogInit("RingInit", gA4RingInitCalls, true, a1, 0);
     logHook("RingInit", a1, orgRingInit);
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgRingInit);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+    a5LogInit("RingInit", gA4RingInitCalls, false, a1, ret);
     logRet("RingInit", a1, ret);
     return ret;
 }
@@ -779,6 +954,7 @@ uint64_t GLKGfx::wrapRingInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
 uint64_t GLKGfx::wrapGuCLoadBin(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                 uint64_t a5, uint64_t a6) {
     ++gA4GuCLoadCalls;
+    a5LogInit("GuCLoadBin", gA4GuCLoadCalls, true, a1, 0);
     logHook("GuCLoadBin", a1, orgGuCLoadBin);
 
     // Tahap A: penanda tanpa batas cache hook (16 baris) supaya terlihat pasti
@@ -793,12 +969,14 @@ uint64_t GLKGfx::wrapGuCLoadBin(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     if (glkSkipFirmware) {
         GLKKLOG("hook", "GLKGfx: GuCLoadBin DILEWATI this=0x%llx reload=0x%llx -> return 0",
                a1, a2);
+        a5LogInit("GuCLoadBin", gA4GuCLoadCalls, false, a1, 0);
         return 0;
     }
 
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgGuCLoadBin);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+    a5LogInit("GuCLoadBin", gA4GuCLoadCalls, false, a1, ret);
     logRet("GuCLoadBin", a1, ret);
     return ret;
 }
@@ -945,6 +1123,13 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         for (uint32_t i = 0; i < gA3RouteReqCount && i < 19; ++i) {
             if (!(gA3RouteMask & (1u << i)))
                 GLKKLOG("init", "GLKGfx: A3MISS idx=%u sym=%s", i, kA3ReqNames[i]);
+        }
+        // Tahap A5: status route stub submit/eksekusi (dipisah dari A3).
+        GLKKLOG("init", "GLKGfx: A5ROUTE ok=%d reqs=%u installed=0x%08x",
+                gA5RouteOk ? 1 : 0, gA5RouteReqCount, gA5RouteMask);
+        for (uint32_t i = 0; i < gA5RouteReqCount && i < 11; ++i) {
+            if (!(gA5RouteMask & (1u << i)))
+                GLKKLOG("init", "GLKGfx: A5MISS idx=%u sym=%s", i, kA5ReqNames[i]);
         }
     }
 
@@ -1279,6 +1464,103 @@ uint64_t GLKGfx::wrapSafeForceWakeBool(uint64_t a1, uint64_t a2, uint64_t a3, ui
     return ret;
 }
 
+// ------------------------------------------------------------
+// Tahap A5: observer jalur submit/eksekusi (stub no-op) + ring-enable.
+// Stub dtHook* disasm (0x3e5de-0x3e632): 55 48 89 e5 5d c3 =
+//   push rbp; mov rbp,rsp; pop rbp; ret  -> benar-benar no-op.
+// Karena no-op, wrapper mencatat lalu return 0 TANPA memanggil trampoline.
+// Ini menghindari ABI 7-argumen (arg ke-7 ada di stack) dan dijamin tidak
+// mengubah perilaku. logRingSetEnabled (fungsi NYATA) tetap lewat trampoline.
+// ------------------------------------------------------------
+static void a5Log(const char *tag, uint32_t n, uint64_t a1, uint64_t a2,
+                  uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
+    if (!glkRingTimer || !gAccelSeenNs) return;
+    if (n > kA5PerFnCap || gA5LogTotal >= kA5LogTotalCap) return;
+    ++gA5LogTotal;
+    GLKKLOG("a5", "GLKGfx: A5 %s #%u a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx a5=0x%llx a6=0x%llx el=%llu ms",
+            tag, n, a1, a2, a3, a4, a5, a6, (unsigned long long)glkElapsedMs());
+}
+
+uint64_t GLKGfx::wrapDtSubmitToRing(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                    uint64_t a5, uint64_t a6) {
+    ++gA5SubToRing;
+    a5Log("SUBRING", gA5SubToRing, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+uint64_t GLKGfx::wrapDtSubmitBatch(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                   uint64_t a5, uint64_t a6) {
+    ++gA5SubBatch;
+    a5Log("SUBBATCH", gA5SubBatch, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+uint64_t GLKGfx::wrapDtWriteStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                  uint64_t a5, uint64_t a6) {
+    ++gA5WriteStamp;
+    a5Log("WRITESTAMP", gA5WriteStamp, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+uint64_t GLKGfx::wrapDtBeginExec(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                 uint64_t a5, uint64_t a6) {
+    ++gA5BeginExec;
+    a5Log("BEGINEXEC", gA5BeginExec, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+uint64_t GLKGfx::wrapDtEndExec(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                               uint64_t a5, uint64_t a6) {
+    ++gA5EndExec;
+    a5Log("ENDEXEC", gA5EndExec, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+uint64_t GLKGfx::wrapDtComplete(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                uint64_t a5, uint64_t a6) {
+    ++gA5Complete;
+    a5Log("COMPLETE", gA5Complete, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+uint64_t GLKGfx::wrapDtPrepQ(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                             uint64_t a5, uint64_t a6) {
+    ++gA5PrepQ;
+    a5Log("PREPQ", gA5PrepQ, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+uint64_t GLKGfx::wrapDtSubmitQ(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                               uint64_t a5, uint64_t a6) {
+    ++gA5SubmitQ;
+    a5Log("SUBMITQ", gA5SubmitQ, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+uint64_t GLKGfx::wrapDtSwCtxCreate(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                   uint64_t a5, uint64_t a6) {
+    ++gA5SwCtxCreate;
+    a5Log("SWCTXCREATE", gA5SwCtxCreate, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+uint64_t GLKGfx::wrapDtSwCtxDestroy(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                    uint64_t a5, uint64_t a6) {
+    ++gA5SwCtxDestroy;
+    a5Log("SWCTXDESTROY", gA5SwCtxDestroy, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+uint64_t GLKGfx::wrapLogRingSetEnabled(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                       uint64_t a5, uint64_t a6) {
+    if (a2 != 0) ++gA5RingEn; else ++gA5RingDis;
+    a5Log(a2 ? "RING-EN" : "RING-DIS", a2 ? gA5RingEn : gA5RingDis,
+          a1, a2, a3, a4, a5, a6);
+    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    Fn orig = reinterpret_cast<Fn>(orgLogRingSetEnabled);
+    return orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+}
+
 // Tahap D: guard NULL.
 // Backtrace panic: verifyThrottling -> getLastContextRunTimeNS dengan this == NULL.
 // [scheduler+0xca0] adalah SATU pointer command streamer (tidak diindeks per engine),
@@ -1429,6 +1711,12 @@ static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
         base = *reinterpret_cast<volatile uint64_t *>(thisPtr + 0x11a8);
 
     GLKKLOG("ring", "GLKGfx:   mmio=0x%llx", base);
+    // Tahap A5: ringkasan jalur submit/eksekusi. Ini yang menjawab apakah GPU
+    // pernah mulai/selesai eksekusi, walau baris A5 individual ter-evict.
+    GLKKLOG("ring", "GLKGfx:   A5CNT sub=%u bb=%u ws=%u beg=%u end=%u cmp=%u prep=%u qkmd=%u swc=%u swd=%u ringen=%u ringdis=%u",
+            gA5SubToRing, gA5SubBatch, gA5WriteStamp, gA5BeginExec, gA5EndExec,
+            gA5Complete, gA5PrepQ, gA5SubmitQ, gA5SwCtxCreate, gA5SwCtxDestroy,
+            gA5RingEn, gA5RingDis);
     if (base < 0xffff000000000000ULL) {
         GLKKLOG("ring", "GLKGfx:   mmio base tidak valid, dump dibatalkan");
         return;
