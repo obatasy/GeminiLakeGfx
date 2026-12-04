@@ -82,6 +82,13 @@
 //              baris init A2 tidak tertangkap unified log (logd belum siap),
 //          (b) snapshot MMIO tepat SEBELUM #15/#16/#17 supaya domain yang
 //              ACK-nya tidak pernah set terlihat langsung. Tetap observe-only.
+// Tahap A4: log A3 membuktikan semua 19 hook terpasang (installed=0x7ffff)
+//          dan ACK forcewake naik/turun normal di #15/#16, tetapi #17 (pre-state
+//          IDENTIK #15) tidak kembali. A4 menambah: (a) POST #17 + baca ACK
+//          sesudah orig, untuk membedakan "MT macet" vs "hang setelah #17",
+//          (b) refcount this+0x11f0/0x11f4/0x11f8 di #17, (c) counter
+//          CSInit/GuCInit/RingInit/GuCLoadBin dicetak di #17 PRE untuk mengganti
+//          26 baris HOOK/RET yang di-drop kprintf di celah #16 -> #17.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -244,6 +251,15 @@ static uint32_t sfwBoolCount = 0;
 static uint32_t sfwBoolRetCount = 0;
 static constexpr uint32_t kSfwOtherCap = 96;
 static uint32_t guCLoadCallCount = 0;
+
+// Tahap A4: counter panggilan fungsi init, dicetak sekali di ForceWakeMT #17
+// PRE. Tujuan: menggantikan 26 baris HOOK/RET yang di-drop kprintf di celah
+// #16 -> #17, supaya terlihat fungsi init mana yang jalan sebelum hang.
+static uint32_t gA4CsInitCalls   = 0;
+static uint32_t gA4GuCInitCalls  = 0;
+static uint32_t gA4RingInitCalls = 0;
+static uint32_t gA4GuCLoadCalls  = 0;
+static bool     gA4Post17Done    = false;
 
 // Tahap A3: status route disimpan saat init lalu dicetak pada ForceWakeMT
 // pertama, karena baris init A2 tidak tertangkap unified log (logd belum siap
@@ -724,6 +740,7 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
 // ============================================================
 uint64_t GLKGfx::wrapCSInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                             uint64_t a5, uint64_t a6) {
+    ++gA4CsInitCalls;
     logHook("CSInit", a1, orgCSInit);
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgCSInit);
@@ -734,6 +751,7 @@ uint64_t GLKGfx::wrapCSInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 
 uint64_t GLKGfx::wrapGuCInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                              uint64_t a5, uint64_t a6) {
+    ++gA4GuCInitCalls;
     logHook("GuCInit", a1, orgGuCInit);
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgGuCInit);
@@ -744,6 +762,7 @@ uint64_t GLKGfx::wrapGuCInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 
 uint64_t GLKGfx::wrapRingInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                               uint64_t a5, uint64_t a6) {
+    ++gA4RingInitCalls;
     logHook("RingInit", a1, orgRingInit);
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgRingInit);
@@ -759,6 +778,7 @@ uint64_t GLKGfx::wrapRingInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
 // Tanpa -glknofw -> pass-through penuh (perilaku Tahap B).
 uint64_t GLKGfx::wrapGuCLoadBin(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                 uint64_t a5, uint64_t a6) {
+    ++gA4GuCLoadCalls;
     logHook("GuCLoadBin", a1, orgGuCLoadBin);
 
     // Tahap A: penanda tanpa batas cache hook (16 baris) supaya terlihat pasti
@@ -964,9 +984,44 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         }
     }
 
+    // Tahap A4: di #17 cetak refcount domain + counter fungsi init. Refcount
+    // dibaca SEBELUM orig; pada titik ini SafeForceWakeEbj sudah menaikkan
+    // ketiganya (0->1), jadi nilai yang diharapkan 1/1/1. Kalau ada yang != 1,
+    // berarti refcount tidak seimbang. Counter menunjukkan fungsi init mana yang
+    // jalan di celah #16 -> #17 (26 baris HOOK/RET yang di-drop kprintf).
+    if (fwCallCount == 17) {
+        uint64_t rcR = 0, rcM = 0, rcB = 0;
+        if (a1 >= 0xffff000000000000ULL) {
+            rcR = *reinterpret_cast<volatile uint32_t *>(a1 + 0x11f0);
+            rcM = *reinterpret_cast<volatile uint32_t *>(a1 + 0x11f4);
+            rcB = *reinterpret_cast<volatile uint32_t *>(a1 + 0x11f8);
+        }
+        GLKKLOG("fwake", "GLKGfx: A4REF #17 rc R=%llu M=%llu B=%llu", rcR, rcM, rcB);
+        GLKKLOG("fwake", "GLKGfx: A4INIT CSInit=%u GuCInit=%u RingInit=%u GuCLoadBin=%u",
+                gA4CsInitCalls, gA4GuCInitCalls, gA4RingInitCalls, gA4GuCLoadCalls);
+    }
+
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgForceWakeMT);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+
+    // Tahap A4: kalau #17 KEMBALI, cetak POST + ACK sesudahnya. Kalau baris ini
+    // TIDAK muncul di log, berarti #17 benar-benar macet di dalam orig (MT).
+    // Kalau muncul dengan ack=0x2, MT sukses dan hang terjadi setelah #17.
+    if (fwCallCount == 17 && !gA4Post17Done) {
+        gA4Post17Done = true;
+        uint64_t base = gMmioBase;
+        if (base < 0xffff000000000000ULL && a1 >= 0xffff000000000000ULL)
+            base = *reinterpret_cast<volatile uint64_t *>(a1 + 0x11a8);
+        uint32_t ackR = 0, ackM = 0, ackB = 0;
+        if (base >= 0xffff000000000000ULL) {
+            ackR = *reinterpret_cast<volatile uint32_t *>(base + 0xD84);
+            ackM = *reinterpret_cast<volatile uint32_t *>(base + 0xD88);
+            ackB = *reinterpret_cast<volatile uint32_t *>(base + 0x130044);
+        }
+        GLKKLOG("fwake", "GLKGfx: A4POST #17 RETURNED ret=0x%llx ack R=0x%x M=0x%x B=0x%x",
+                ret, ackR, ackM, ackB);
+    }
 
     // Tahap M: catat waktu + cache base MMIO sekali. Timer IOTimerEventSource
     // membaca gAccelThis sendiri; tidak ada penjadwalan dari konteks driver.
