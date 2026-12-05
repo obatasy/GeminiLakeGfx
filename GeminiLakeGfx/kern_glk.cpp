@@ -181,6 +181,22 @@ private:
     static mach_vm_address_t orgDtSwCtxDestroy;
     static mach_vm_address_t orgLogRingSetEnabled;
 
+    // Tahap A6: jalur init/submit/wait yang SEBENARNYA (execlist + stamp).
+    // Semua alamat & prologue diverifikasi dari LC_SYMTAB AppleIntelSKLGraphics
+    // 18.0.8; semuanya diawali 0x55 (push rbp), jadi aman untuk E9 rel32 5 byte.
+    static mach_vm_address_t orgA6RingInitBase;
+    static mach_vm_address_t orgA6InitRingControl;
+    static mach_vm_address_t orgA6InitRingRegisters;
+    static mach_vm_address_t orgA6InitRingGpuVA;
+    static mach_vm_address_t orgA6UpdateRingTail;
+    static mach_vm_address_t orgA6WriteDWord;
+    static mach_vm_address_t orgA6WriteStamp;
+    static mach_vm_address_t orgA6CommitStamp;
+    static mach_vm_address_t orgA6SleepForStamp;
+    static mach_vm_address_t orgA6DequeueExecList;
+    static mach_vm_address_t orgA6PrepareExecList;
+    static mach_vm_address_t orgA6SubmitExecList;
+
     static uint64_t wrapCSBaseInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                    uint64_t a5, uint64_t a6);
     static uint64_t wrapHwStatusPage(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -219,6 +235,32 @@ private:
                                        uint64_t a5, uint64_t a6);
     static uint64_t wrapLogRingSetEnabled(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                           uint64_t a5, uint64_t a6);
+
+    // Tahap A6: observer jalur init/submit/wait nyata. Pass-through murni.
+    static uint64_t wrapA6RingInitBase(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                       uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6InitRingControl(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                          uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6InitRingRegisters(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                            uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6InitRingGpuVA(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                        uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6UpdateRingTail(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                         uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6WriteDWord(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                     uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6WriteStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                     uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6CommitStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                      uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6SleepForStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                        uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6DequeueExecList(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                          uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6PrepareExecList(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                          uint64_t a5, uint64_t a6);
+    static uint64_t wrapA6SubmitExecList(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                         uint64_t a5, uint64_t a6);
 
     // Generic wrappers: teruskan hingga 6 argumen (System V AMD64: RDI, RSI, RDX, RCX, R8, R9)
     // Kembalikan uint64_t untuk preserve register RAX apa adanya.
@@ -292,6 +334,18 @@ mach_vm_address_t GLKGfx::orgDtSubmitQ         = 0;
 mach_vm_address_t GLKGfx::orgDtSwCtxCreate     = 0;
 mach_vm_address_t GLKGfx::orgDtSwCtxDestroy    = 0;
 mach_vm_address_t GLKGfx::orgLogRingSetEnabled = 0;
+mach_vm_address_t GLKGfx::orgA6RingInitBase     = 0;
+mach_vm_address_t GLKGfx::orgA6InitRingControl  = 0;
+mach_vm_address_t GLKGfx::orgA6InitRingRegisters = 0;
+mach_vm_address_t GLKGfx::orgA6InitRingGpuVA    = 0;
+mach_vm_address_t GLKGfx::orgA6UpdateRingTail   = 0;
+mach_vm_address_t GLKGfx::orgA6WriteDWord       = 0;
+mach_vm_address_t GLKGfx::orgA6WriteStamp       = 0;
+mach_vm_address_t GLKGfx::orgA6CommitStamp      = 0;
+mach_vm_address_t GLKGfx::orgA6SleepForStamp    = 0;
+mach_vm_address_t GLKGfx::orgA6DequeueExecList  = 0;
+mach_vm_address_t GLKGfx::orgA6PrepareExecList  = 0;
+mach_vm_address_t GLKGfx::orgA6SubmitExecList   = 0;
 
 // Tahap A: base load AppleIntelSKLGraphics. RA0 dari wrapper SafeForceWake
 // dikurangi base ini menjadi offset di dalam binary, sehingga call site luar
@@ -345,6 +399,31 @@ static const uint32_t kA5LogTotalCap = 100;
 static bool     gA5RouteOk        = false;
 static uint32_t gA5RouteMask      = 0;
 static uint32_t gA5RouteReqCount  = 0;
+
+// Tahap A6: penghitung per-fungsi jalur init/submit/wait nyata. Cap dibuat
+// longgar supaya panggilan menjelang hang (bukan hanya yang paling awal) tetap
+// tercatat; kprintf menyimpan baris TERAKHIR, jadi yang penting adalah event
+// tepat sebelum macet. writeDWord dibatasi lebih ketat karena frekuensinya
+// tinggi (banyak dword per satu submit).
+static uint32_t gA6RingInitBase      = 0;
+static uint32_t gA6InitRingControl   = 0;
+static uint32_t gA6InitRingRegisters = 0;
+static uint32_t gA6InitRingGpuVA     = 0;
+static uint32_t gA6UpdateRingTail    = 0;
+static uint32_t gA6WriteDWord        = 0;
+static uint32_t gA6WriteStamp        = 0;
+static uint32_t gA6CommitStamp       = 0;
+static uint32_t gA6SleepForStamp     = 0;
+static uint32_t gA6DequeueExecList   = 0;
+static uint32_t gA6PrepareExecList   = 0;
+static uint32_t gA6SubmitExecList    = 0;
+static uint32_t gA6LogTotal          = 0;
+static const uint32_t kA6PerFnCap      = 128;
+static const uint32_t kA6WriteDWordCap = 64;
+static const uint32_t kA6LogTotalCap   = 2000;
+static bool     gA6RouteOk        = false;
+static uint32_t gA6RouteMask      = 0;
+static uint32_t gA6RouteReqCount  = 0;
 
 // Tahap A3: status route disimpan saat init lalu dicetak pada ForceWakeMT
 // pertama, karena baris init A2 tidak tertangkap unified log (logd belum siap
@@ -613,6 +692,26 @@ static const char * const kSymDtSwCtxCreate    = "__Z19dtHookSwCtxCreationxj";  
 static const char * const kSymDtSwCtxDestroy   = "__Z18dtHookSwCtxDestroyxj";              // 0x3e5ea
 static const char * const kSymLogRingSetEnabled = "__ZN12IGScheduler417logRingSetEnabledEb"; // 0x6e32
 
+// Tahap A6: jalur init/submit/wait NYATA. Alamat dari LC_SYMTAB 18.0.8, dan
+// prologue diverifikasi: semua diawali 0x55 48 89 e5 (push rbp; mov rbp,rsp).
+// Catatan penting:
+//   - IGHardwareRingBufferMain::init SUDAH di-route A3 (kSymRingInit); A6 hanya
+//     mengambil base IGHardwareRingBuffer::init (0x286e2) yang belum disentuh.
+//   - submitToRing/sleepForStamp/writeStamp/commitStamp di sini method NYATA,
+//     bukan stub dtHook* A5.
+static const char * const kSymA6RingInitBase      = "__ZN20IGHardwareRingBuffer4initEP17IGHardwareContext";            // 0x286e2
+static const char * const kSymA6InitRingControl   = "__ZN17IGHardwareContext15initRingControlEb";                       // 0x67f0e
+static const char * const kSymA6InitRingRegisters = "__ZN17IGHardwareContext17initRingRegistersEv";                     // 0x67e3e
+static const char * const kSymA6InitRingGpuVA     = "__ZN17IGHardwareContext25initRingGPUVirtualAddressEv";             // 0x67ed8
+static const char * const kSymA6UpdateRingTail    = "__ZN17IGHardwareContext14updateRingTailEj";                        // 0x67f84
+static const char * const kSymA6WriteDWord        = "__ZN20IGHardwareRingBuffer10writeDWordEj";                         // 0x28ed0
+static const char * const kSymA6WriteStamp        = "__ZN24IGHardwareRingBufferMain10writeStampEjb";                    // 0x6f406
+static const char * const kSymA6CommitStamp       = "__ZN24IGHardwareRingBufferMain18commitStampCommandEjb";             // 0x6f2d6
+static const char * const kSymA6SleepForStamp     = "__ZN18IGAccelFIFOChannel13sleepForStampEjPj";                      // 0x33080
+static const char * const kSymA6DequeueExecList   = "__ZN26IGHardwareCommandStreamer515dequeueExecListEj";              // 0x22e8c
+static const char * const kSymA6PrepareExecList   = "__ZN26IGHardwareCommandStreamer524prepareExecListAndSubmitEjjPKj"; // 0x2353a
+static const char * const kSymA6SubmitExecList    = "__ZN26IGHardwareCommandStreamer514submitExecListEj";               // 0x220fe
+
 // Tahap D — null-guard. Diverifikasi dari strtab DAN dari backtrace panic:
 // panic 2026-12-01 07:47, RIP = kext_base + 0x22970 (fungsi + 0x4), CR2 = 0x70, RDI = 0
 //   IGScheduler5::verifyThrottling + 0xd4  ->  rdi = [scheduler+0xca0]
@@ -656,6 +755,14 @@ static const char * const kA5ReqNames[11] = {
     kSymDtSubmitToRing, kSymDtSubmitBatch, kSymDtWriteStamp, kSymDtBeginExec,
     kSymDtEndExec, kSymDtComplete, kSymDtPrepQ, kSymDtSubmitQ,
     kSymDtSwCtxCreate, kSymDtSwCtxDestroy, kSymLogRingSetEnabled
+};
+
+// Tahap A6: urutan HARUS sama dengan array a6reqs di processKext (untuk A6MISS).
+static const char * const kA6ReqNames[12] = {
+    kSymA6RingInitBase, kSymA6InitRingControl, kSymA6InitRingRegisters,
+    kSymA6InitRingGpuVA, kSymA6UpdateRingTail, kSymA6WriteDWord,
+    kSymA6WriteStamp, kSymA6CommitStamp, kSymA6SleepForStamp,
+    kSymA6DequeueExecList, kSymA6PrepareExecList, kSymA6SubmitExecList
 };
 
 // KextInfo untuk AppleIntelSKLGraphics (file-scope, pola WhateverGreen — ASUMSI)
@@ -875,6 +982,46 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
         patcher.clearError();
     } else {
         GLKKLOG("init", "GLKGfx: A5 routed 11 symbols (short) installed=0x%08x", gA5RouteMask);
+    }
+
+    // Tahap A6: route jalur init/submit/wait NYATA secara terpisah (short).
+    // FAKTA (LC_SYMTAB 18.0.8): ke-12 simbol ada, prologue diawali
+    // 0x55 48 89 e5 (push rbp; mov rbp,rsp), dan TIDAK tumpang tindih dengan
+    // 19 route A3 maupun 11 route A5 (route ganda = PANIC di Lilu).
+    // Short (E9 rel32, 5 byte) dipakai karena tidak memakai address-slot dan
+    // hanya menimpa 5 byte pertama; semua target jauh lebih panjang dari itu.
+    KernelPatcher::RouteRequest a6reqs[] = {
+        { kSymA6RingInitBase,      reinterpret_cast<mach_vm_address_t>(wrapA6RingInitBase),      orgA6RingInitBase      },
+        { kSymA6InitRingControl,   reinterpret_cast<mach_vm_address_t>(wrapA6InitRingControl),   orgA6InitRingControl   },
+        { kSymA6InitRingRegisters, reinterpret_cast<mach_vm_address_t>(wrapA6InitRingRegisters), orgA6InitRingRegisters },
+        { kSymA6InitRingGpuVA,     reinterpret_cast<mach_vm_address_t>(wrapA6InitRingGpuVA),     orgA6InitRingGpuVA     },
+        { kSymA6UpdateRingTail,    reinterpret_cast<mach_vm_address_t>(wrapA6UpdateRingTail),    orgA6UpdateRingTail    },
+        { kSymA6WriteDWord,        reinterpret_cast<mach_vm_address_t>(wrapA6WriteDWord),        orgA6WriteDWord        },
+        { kSymA6WriteStamp,        reinterpret_cast<mach_vm_address_t>(wrapA6WriteStamp),        orgA6WriteStamp        },
+        { kSymA6CommitStamp,       reinterpret_cast<mach_vm_address_t>(wrapA6CommitStamp),       orgA6CommitStamp       },
+        { kSymA6SleepForStamp,     reinterpret_cast<mach_vm_address_t>(wrapA6SleepForStamp),     orgA6SleepForStamp     },
+        { kSymA6DequeueExecList,   reinterpret_cast<mach_vm_address_t>(wrapA6DequeueExecList),   orgA6DequeueExecList   },
+        { kSymA6PrepareExecList,   reinterpret_cast<mach_vm_address_t>(wrapA6PrepareExecList),   orgA6PrepareExecList   },
+        { kSymA6SubmitExecList,    reinterpret_cast<mach_vm_address_t>(wrapA6SubmitExecList),    orgA6SubmitExecList    },
+    };
+    bool okA6 = patcher.routeMultipleShort(index, a6reqs, arrsize(a6reqs), address, size);
+    gA6RouteOk       = okA6;
+    gA6RouteReqCount = (uint32_t)arrsize(a6reqs);
+    {
+        uint32_t m = 0;
+        for (size_t i = 0; i < arrsize(a6reqs); ++i)
+            if (a6reqs[i].org && *a6reqs[i].org) m |= 1u << i;
+        gA6RouteMask = m;
+    }
+    if (!okA6) {
+        GLKKLOG("init", "GLKGfx: A6 short route failed error=%d installed=0x%08x",
+                (int)patcher.getError(), gA6RouteMask);
+        for (size_t i = 0; i < arrsize(a6reqs); ++i)
+            if (a6reqs[i].org && !*a6reqs[i].org)
+                GLKKLOG("init", "GLKGfx: A6 symbol not found: %s", kA6ReqNames[i]);
+        patcher.clearError();
+    } else {
+        GLKKLOG("init", "GLKGfx: A6 routed 12 symbols (short) installed=0x%08x", gA6RouteMask);
     }
 
     // Tahap A: buat thread dump lebih awal. Init plugin sudah mencobanya;
@@ -1130,6 +1277,13 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         for (uint32_t i = 0; i < gA5RouteReqCount && i < 11; ++i) {
             if (!(gA5RouteMask & (1u << i)))
                 GLKKLOG("init", "GLKGfx: A5MISS idx=%u sym=%s", i, kA5ReqNames[i]);
+        }
+        // Tahap A6: status route jalur init/submit/wait nyata.
+        GLKKLOG("init", "GLKGfx: A6ROUTE ok=%d reqs=%u installed=0x%08x",
+                gA6RouteOk ? 1 : 0, gA6RouteReqCount, gA6RouteMask);
+        for (uint32_t i = 0; i < gA6RouteReqCount && i < 12; ++i) {
+            if (!(gA6RouteMask & (1u << i)))
+                GLKKLOG("init", "GLKGfx: A6MISS idx=%u sym=%s", i, kA6ReqNames[i]);
         }
     }
 
@@ -1570,6 +1724,158 @@ uint64_t GLKGfx::wrapLogRingSetEnabled(uint64_t a1, uint64_t a2, uint64_t a3, ui
     return a5CallOrg(orgLogRingSetEnabled, a1, a2, a3, a4, a5, a6);
 }
 
+// ------------------------------------------------------------
+// Tahap A6: observer jalur init/submit/wait NYATA.
+// Semua wrapper pass-through: panggil trampoline, kembalikan nilai asli.
+// Tidak ada argumen/return yang diubah. Log dibatasi per-fungsi + total.
+// ------------------------------------------------------------
+static inline bool a6Wanted(uint32_t n, uint32_t cap) {
+    return glkRingTimer && gAccelSeenNs && n <= cap && gA6LogTotal < kA6LogTotalCap;
+}
+
+// Baca stamp GPU dari memori ring: [ring+0x30] + ([ring+0x38] << 6), dengan
+// hitungan completed di byte [ring+0x40]. Layout ini FAKTA dari disassembly
+// sleepForStamp (0x291ca..) dan notifyComplete (0x330da..0x330f7).
+// Guard alamat kernel supaya wrapper tidak fault kalau pointer belum valid.
+struct A6StampInfo {
+    uint64_t base;
+    uint32_t idx;
+    uint32_t cmpl;
+    uint32_t cur;
+    bool     ok;
+};
+
+static void a6StampInfo(uint64_t ring, A6StampInfo &s) {
+    s.base = 0; s.idx = 0xffffffffu; s.cmpl = 0xffffffffu;
+    s.cur  = 0xffffffffu; s.ok = false;
+    if (ring < 0xffff000000000000ULL) return;
+    uint64_t base = *reinterpret_cast<volatile uint64_t *>(ring + 0x30);
+    uint32_t idx  = *reinterpret_cast<volatile uint32_t *>(ring + 0x38);
+    s.base = base;
+    s.idx  = idx;
+    s.cmpl = *reinterpret_cast<volatile uint8_t *>(ring + 0x40);
+    if (base < 0xffff000000000000ULL) return;
+    s.cur = *reinterpret_cast<volatile uint32_t *>(base + (static_cast<uint64_t>(idx) << 6));
+    s.ok  = true;
+}
+
+// ENTER/LEAVE + nilai balik. LEAVE yang tidak pernah muncul = fungsi macet.
+static uint64_t runA6(const char *name, uint32_t *counter, uint32_t cap,
+                      mach_vm_address_t org,
+                      uint64_t a1, uint64_t a2, uint64_t a3,
+                      uint64_t a4, uint64_t a5, uint64_t a6) {
+    ++(*counter);
+    uint32_t n = *counter;
+    bool want = a6Wanted(n, cap);
+    if (want) {
+        ++gA6LogTotal;
+        GLKKLOG("a6", "GLKGfx: A6 %s ENTER #%u a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx el=%llu ms",
+                name, n, a1, a2, a3, a4, (unsigned long long)glkElapsedMs());
+    }
+    uint64_t ret = a5CallOrg(org, a1, a2, a3, a4, a5, a6);
+    if (want)
+        GLKKLOG("a6", "GLKGfx: A6 %s LEAVE #%u ret=0x%llx el=%llu ms",
+                name, n, ret, (unsigned long long)glkElapsedMs());
+    return ret;
+}
+
+uint64_t GLKGfx::wrapA6RingInitBase(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                    uint64_t a5, uint64_t a6) {
+    return runA6("RINGINIT", &gA6RingInitBase, kA6PerFnCap, orgA6RingInitBase,
+                 a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapA6InitRingControl(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                       uint64_t a5, uint64_t a6) {
+    return runA6("RINGCTL", &gA6InitRingControl, kA6PerFnCap, orgA6InitRingControl,
+                 a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapA6InitRingRegisters(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                         uint64_t a5, uint64_t a6) {
+    return runA6("RINGREGS", &gA6InitRingRegisters, kA6PerFnCap, orgA6InitRingRegisters,
+                 a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapA6InitRingGpuVA(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                     uint64_t a5, uint64_t a6) {
+    return runA6("RINGGPUVA", &gA6InitRingGpuVA, kA6PerFnCap, orgA6InitRingGpuVA,
+                 a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapA6UpdateRingTail(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                      uint64_t a5, uint64_t a6) {
+    return runA6("RINGTAIL", &gA6UpdateRingTail, kA6PerFnCap, orgA6UpdateRingTail,
+                 a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapA6WriteDWord(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                  uint64_t a5, uint64_t a6) {
+    return runA6("WRITEDWORD", &gA6WriteDWord, kA6WriteDWordCap, orgA6WriteDWord,
+                 a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapA6WriteStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                  uint64_t a5, uint64_t a6) {
+    return runA6("WRITESTAMP", &gA6WriteStamp, kA6PerFnCap, orgA6WriteStamp,
+                 a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapA6CommitStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                   uint64_t a5, uint64_t a6) {
+    return runA6("COMMITSTAMP", &gA6CommitStamp, kA6PerFnCap, orgA6CommitStamp,
+                 a1, a2, a3, a4, a5, a6);
+}
+
+// Titik tunggu stamp. a1=IGAccelFIFOChannel*, a2=target stamp, a3=uint32_t* out.
+// Catat target + stamp GPU SEBELUM dan SESUDAH panggilan: kalau ret=0xe00002d6
+// dan out tetap 0, GPU tidak pernah menulis stamp -> submit tidak sampai GPU.
+uint64_t GLKGfx::wrapA6SleepForStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                     uint64_t a5, uint64_t a6) {
+    ++gA6SleepForStamp;
+    uint32_t n = gA6SleepForStamp;
+    bool want = a6Wanted(n, kA6PerFnCap);
+    uint64_t ring = 0;
+    if (a1 >= 0xffff000000000000ULL)
+        ring = *reinterpret_cast<volatile uint64_t *>(a1 + 0x130);
+    if (want) {
+        ++gA6LogTotal;
+        A6StampInfo si; a6StampInfo(ring, si);
+        GLKKLOG("a6", "GLKGfx: A6 SLEEP-ENTER #%u chan=0x%llx ring=0x%llx target=%llu cur=0x%x base=0x%llx idx=%u cmpl=%u el=%llu ms",
+                n, a1, ring, a2, si.cur, si.base, si.idx, si.cmpl,
+                (unsigned long long)glkElapsedMs());
+    }
+    uint64_t ret = a5CallOrg(orgA6SleepForStamp, a1, a2, a3, a4, a5, a6);
+    if (want) {
+        uint32_t out = 0xffffffffu;
+        if (a3 >= 0xffff000000000000ULL)
+            out = *reinterpret_cast<volatile uint32_t *>(a3);
+        A6StampInfo si; a6StampInfo(ring, si);
+        GLKKLOG("a6", "GLKGfx: A6 SLEEP-LEAVE #%u ret=0x%llx out=0x%x cur=0x%x idx=%u cmpl=%u el=%llu ms",
+                n, ret, out, si.cur, si.idx, si.cmpl,
+                (unsigned long long)glkElapsedMs());
+    }
+    return ret;
+}
+
+uint64_t GLKGfx::wrapA6DequeueExecList(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                       uint64_t a5, uint64_t a6) {
+    return runA6("DEQUEUEEL", &gA6DequeueExecList, kA6PerFnCap, orgA6DequeueExecList,
+                 a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapA6PrepareExecList(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                       uint64_t a5, uint64_t a6) {
+    return runA6("PREPAREEL", &gA6PrepareExecList, kA6PerFnCap, orgA6PrepareExecList,
+                 a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t GLKGfx::wrapA6SubmitExecList(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                      uint64_t a5, uint64_t a6) {
+    return runA6("SUBMITEL", &gA6SubmitExecList, kA6PerFnCap, orgA6SubmitExecList,
+                 a1, a2, a3, a4, a5, a6);
+}
+
 // Tahap D: guard NULL.
 // Backtrace panic: verifyThrottling -> getLastContextRunTimeNS dengan this == NULL.
 // [scheduler+0xca0] adalah SATU pointer command streamer (tidak diindeks per engine),
@@ -1726,6 +2032,13 @@ static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
             gA5SubToRing, gA5SubBatch, gA5WriteStamp, gA5BeginExec, gA5EndExec,
             gA5Complete, gA5PrepQ, gA5SubmitQ, gA5SwCtxCreate, gA5SwCtxDestroy,
             gA5RingEn, gA5RingDis);
+    // Tahap A6: ringkasan jalur nyata. Kalau sleepForStamp > 0 tetapi
+    // submitExecList == 0, GPU tidak pernah menerima exec list -> tunggu stamp
+    // pasti timeout. Kalau keduanya > 0, submit sampai tapi stamp tetap 0.
+    GLKKLOG("ring", "GLKGfx:   A6CNT rinit=%u rctl=%u rregs=%u rgpuva=%u rtail=%u wd=%u ws=%u cs=%u slp=%u dq=%u prep=%u sub=%u",
+            gA6RingInitBase, gA6InitRingControl, gA6InitRingRegisters, gA6InitRingGpuVA,
+            gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp, gA6CommitStamp,
+            gA6SleepForStamp, gA6DequeueExecList, gA6PrepareExecList, gA6SubmitExecList);
     if (base < 0xffff000000000000ULL) {
         GLKKLOG("ring", "GLKGfx:   mmio base tidak valid, dump dibatalkan");
         return;
