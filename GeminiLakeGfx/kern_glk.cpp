@@ -1849,6 +1849,12 @@ uint64_t GLKGfx::wrapA6SleepForStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint
                                      uint64_t a5, uint64_t a6) {
     ++gA6SleepForStamp;
     uint32_t n = gA6SleepForStamp;
+    // Tahap A7: first-hit TANPA syarat -glkdump/gAccelSeenNs. Ini titik paling
+    // menentukan: di boot gagal 06:14 driver menunggu stamp 66x; kalau baris ini
+    // tidak muncul, hook-nya memang tidak pernah dipanggil.
+    if (n == 1)
+        GLKKLOG("a6", "GLKGfx: A6 SLEEP FIRST a1=0x%llx target=%llu a3=0x%llx el=%llu ms",
+                a1, (unsigned long long)a2, a3, (unsigned long long)glkElapsedMs());
     bool want = a6Wanted(n, kA6PerFnCap);
     uint64_t ring = 0;
     if (a1 >= 0xffff000000000000ULL)
