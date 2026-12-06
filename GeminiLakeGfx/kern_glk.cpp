@@ -1360,6 +1360,15 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         }
         GLKKLOG("fwake", "GLKGfx: A4POST #17 RETURNED ret=0x%llx ack R=0x%x M=0x%x B=0x%x",
                 ret, ackR, ackM, ackB);
+        // Tahap A7: snapshot counter A6 TANPA syarat -glkdump. Baris ini dicetak
+        // di #17 (~36.8 s) sehingga pasti tertangkap unified log. Kalau semua nol,
+        // 12 hook A6 memang tidak pernah dipanggil sebelum #17. Kalau ada yang >0,
+        // hook jalan tetapi log individual-nya ter-gate gAccelSeenNs/-glkdump.
+        GLKKLOG("fwake", "GLKGfx: A6BOOTSUM glkdump=%d glknofw=%d rinit=%u rctl=%u rregs=%u rgpuva=%u rtail=%u wd=%u ws=%u cs=%u slp=%u dq=%u prep=%u sub=%u",
+                glkRingTimer ? 1 : 0, glkSkipFirmware ? 1 : 0,
+                gA6RingInitBase, gA6InitRingControl, gA6InitRingRegisters, gA6InitRingGpuVA,
+                gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp, gA6CommitStamp,
+                gA6SleepForStamp, gA6DequeueExecList, gA6PrepareExecList, gA6SubmitExecList);
     }
 
     // Tahap M: catat waktu + cache base MMIO sekali. Timer IOTimerEventSource
@@ -1766,6 +1775,12 @@ static uint64_t runA6(const char *name, uint32_t *counter, uint32_t cap,
                       uint64_t a4, uint64_t a5, uint64_t a6) {
     ++(*counter);
     uint32_t n = *counter;
+    // Tahap A7: first-hit TANPA syarat -glkdump/gAccelSeenNs. Kalau hook benar-
+    // benar dipanggil, minimal satu baris ini muncul (walau nanti ter-evict,
+    // A6BOOTSUM di #17 tetap menyimpan angkanya).
+    if (n == 1)
+        GLKKLOG("a6", "GLKGfx: A6 %s FIRST a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx el=%llu ms",
+                name, a1, a2, a3, a4, (unsigned long long)glkElapsedMs());
     bool want = a6Wanted(n, cap);
     if (want) {
         ++gA6LogTotal;
