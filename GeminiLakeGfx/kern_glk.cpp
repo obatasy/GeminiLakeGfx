@@ -103,6 +103,21 @@
 //          slot __TEXT SKL hanya 23 dan A3 sudah memakai 19, sedangkan
 //          routeMultipleLong akan jatuh ke patch inline 14 byte yang menimpa
 //          stub 6 byte berdempetan. Short tidak memakai slot dan aman.
+// Tahap A6: hook observe-only jalur init/submit/wait NYATA (bukan stub):
+//          IGHardwareRingBuffer::init, IGHardwareContext::initRing*, updateRingTail,
+//          writeDWord, writeStamp, commitStampCommand, IGAccelFIFOChannel::
+//          sleepForStamp, IGHardwareCommandStreamer5::dequeueExecList,
+//          prepareExecListAndSubmit, submitExecList. Semua pass-through.
+// Tahap A7/A7b: marker first-hit tanpa gate + A6BOOTSUM di ForceWakeMT #17.
+//          Hasil boot gagal: submit=1, dequeueExecList dipanggil ~129585x
+//          (loop menunggu context selesai), sleepForStamp=0 (bukan jalur itu).
+// Tahap A8: observe-only execlist/CSB/context. HANG DUMP ditambah register dari
+//          laporan Apple sendiri (RCS_EXECLIST_STATUS 0x2234, ELST0/1, PDP0-3,
+//          BB_STATE/ADDR/PREEMPT, RENDER_CTX_*, FAULT_REG 0x4094, IPEHR 0x2068).
+//          Snapshot LIVE (direct MMIO) di submitExecList & dequeueExecList
+//          (n=1/2/10/100/1k/10k/100k) untuk melihat apakah ELST/RING_HEAD
+//          bergerak sebelum hang. Juga mencetak apakah -disablegfxpreemption
+//          benar-benar ada di boot-args (preemptoff=). Tidak menulis MMIO.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -540,6 +555,10 @@ static const char * const kDumpLabels[] = {
 // Tahap I: dump register ring saat hang (direct MMIO, tanpa forcewake)
 static void dumpRingOnce(uint64_t thisPtr, const char *reason);
 
+// Tahap A8: snapshot state execlist/context/batch saat runtime (bukan saat hang),
+// dibaca direct MMIO (tanpa SafeRead/forcewake). Lihat definisi di bawah.
+static void glkA8Snapshot(const char *tag);
+
 static inline uint64_t glkNowNs() {
     // SDK macOS 15: absolutetime_to_nanoseconds(uint64_t, uint64_t *) -> void
     uint64_t ns = 0;
@@ -603,6 +622,12 @@ static inline void glkStartDumpThreadIfNeeded(uint64_t thisPtr) {
 
 // Tahap C: dibaca sekali saat init() dari boot-arg -glknofw
 static bool glkSkipFirmware = false;
+
+// Tahap A8: apakah -disablegfxpreemption ikut di boot-args. Ini flag yang sama
+// yang dibaca driver (string "-disablegfxpreemption" ada di binary
+// AppleIntelSKLGraphics). Disimpan supaya A6BOOTSUM bisa membuktikan apakah
+// percobaan "preemption off" benar-benar aktif di boot tersebut.
+static bool glkPreemptOff = false;
 
 // ============================================================
 // TABEL SIMBOL TARGET — Diverifikasi dari binary
@@ -799,6 +824,13 @@ void GLKGfx::init() {
     GLKKLOG("init", "GLKGfx: -glkdump %s (dump terjadwal %s)",
            glkRingTimer ? "present" : "absent",
            glkRingTimer ? "ENABLED" : "disabled");
+
+    // Tahap A8: flag yang sama dipakai driver untuk mematikan preemption.
+    // Kita hanya membaca; nilai dicetak juga di A6BOOTSUM (ForceWakeMT #17).
+    glkPreemptOff = checkKernelArgument("-disablegfxpreemption");
+    GLKKLOG("init", "GLKGfx: -disablegfxpreemption %s (preemption %s)",
+           glkPreemptOff ? "present" : "absent",
+           glkPreemptOff ? "OFF" : "default/ON");
 
     // Daftarkan callback load — panic kalau gagal (plugin tidak bisa lanjut)
     lilu.onKextLoadForce(&kextSKL, 1,
@@ -1364,8 +1396,8 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         // di #17 (~36.8 s) sehingga pasti tertangkap unified log. Kalau semua nol,
         // 12 hook A6 memang tidak pernah dipanggil sebelum #17. Kalau ada yang >0,
         // hook jalan tetapi log individual-nya ter-gate gAccelSeenNs/-glkdump.
-        GLKKLOG("fwake", "GLKGfx: A6BOOTSUM glkdump=%d glknofw=%d rinit=%u rctl=%u rregs=%u rgpuva=%u rtail=%u wd=%u ws=%u cs=%u slp=%u dq=%u prep=%u sub=%u",
-                glkRingTimer ? 1 : 0, glkSkipFirmware ? 1 : 0,
+        GLKKLOG("fwake", "GLKGfx: A6BOOTSUM glkdump=%d glknofw=%d preemptoff=%d rinit=%u rctl=%u rregs=%u rgpuva=%u rtail=%u wd=%u ws=%u cs=%u slp=%u dq=%u prep=%u sub=%u",
+                glkRingTimer ? 1 : 0, glkSkipFirmware ? 1 : 0, glkPreemptOff ? 1 : 0,
                 gA6RingInitBase, gA6InitRingControl, gA6InitRingRegisters, gA6InitRingGpuVA,
                 gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp, gA6CommitStamp,
                 gA6SleepForStamp, gA6DequeueExecList, gA6PrepareExecList, gA6SubmitExecList);
@@ -1855,6 +1887,11 @@ uint64_t GLKGfx::wrapA6SleepForStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint
     if (n == 1)
         GLKKLOG("a6", "GLKGfx: A6 SLEEP FIRST a1=0x%llx target=%llu a3=0x%llx el=%llu ms",
                 a1, (unsigned long long)a2, a3, (unsigned long long)glkElapsedMs());
+    // Tahap A8: state execlist tepat saat driver mulai menunggu stamp. Kalau di
+    // sini ELST0 valid tetapi returned tetap 0, context memang tidak pernah
+    // selesai (bukan masalah stamp).
+    if (n == 1)
+        glkA8Snapshot("sleep1-pre");
     bool want = a6Wanted(n, kA6PerFnCap);
     uint64_t ring = 0;
     if (a1 >= 0xffff000000000000ULL)
@@ -1879,10 +1916,32 @@ uint64_t GLKGfx::wrapA6SleepForStamp(uint64_t a1, uint64_t a2, uint64_t a3, uint
     return ret;
 }
 
+// Tahap A8: DEQUEUEEL juga custom. A6BOOTSUM boot gagal menunjukkan dq=129585,
+// artinya driver memanggil dequeueExecList ratusan ribu kali (loop menunggu
+// context selesai). Snapshot di beberapa titik (bukan tiap panggilan, supaya
+// tidak membanjiri kprintf) menunjukkan apakah ELST/RING_HEAD bergerak.
 uint64_t GLKGfx::wrapA6DequeueExecList(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                        uint64_t a5, uint64_t a6) {
-    return runA6("DEQUEUEEL", &gA6DequeueExecList, kA6PerFnCap, orgA6DequeueExecList,
-                 a1, a2, a3, a4, a5, a6);
+    ++gA6DequeueExecList;
+    uint32_t n = gA6DequeueExecList;
+    const char *tag = nullptr;
+    if      (n == 1)      tag = "deq1";
+    else if (n == 2)      tag = "deq2";
+    else if (n == 10)     tag = "deq10";
+    else if (n == 100)    tag = "deq100";
+    else if (n == 1000)   tag = "deq1k";
+    else if (n == 10000)  tag = "deq10k";
+    else if (n == 100000) tag = "deq100k";
+    if (tag) {
+        GLKKLOG("a6", "GLKGfx: A6 DQ #%u a1=0x%llx el=%llu ms",
+                n, a1, (unsigned long long)glkElapsedMs());
+        glkA8Snapshot(tag);
+    }
+    uint64_t ret = a5CallOrg(orgA6DequeueExecList, a1, a2, a3, a4, a5, a6);
+    if (tag)
+        GLKKLOG("a6", "GLKGfx: A6 DQ #%u ret=0x%llx el=%llu ms",
+                n, ret, (unsigned long long)glkElapsedMs());
+    return ret;
 }
 
 uint64_t GLKGfx::wrapA6PrepareExecList(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -1891,10 +1950,25 @@ uint64_t GLKGfx::wrapA6PrepareExecList(uint64_t a1, uint64_t a2, uint64_t a3, ui
                  a1, a2, a3, a4, a5, a6);
 }
 
+// Tahap A8: SUBMITEL dibuat custom (bukan runA6) supaya bisa mengambil snapshot
+// execlist tepat SEBELUM/SESUDAH submit. Ini state LIVE (sebelum hang), jadi
+// bisa dibandingkan dengan HANG DUMP yang sudah post-reset.
 uint64_t GLKGfx::wrapA6SubmitExecList(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                       uint64_t a5, uint64_t a6) {
-    return runA6("SUBMITEL", &gA6SubmitExecList, kA6PerFnCap, orgA6SubmitExecList,
-                 a1, a2, a3, a4, a5, a6);
+    ++gA6SubmitExecList;
+    uint32_t n = gA6SubmitExecList;
+    if (n <= 2) {
+        GLKKLOG("a6", "GLKGfx: A6 SUBMIT FIRST#%u a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx a5=0x%llx a6=0x%llx el=%llu ms",
+                n, a1, a2, a3, a4, a5, a6, (unsigned long long)glkElapsedMs());
+        glkA8Snapshot(n == 1 ? "submit1-pre" : "submit2-pre");
+    }
+    uint64_t ret = a5CallOrg(orgA6SubmitExecList, a1, a2, a3, a4, a5, a6);
+    if (n <= 2) {
+        GLKKLOG("a6", "GLKGfx: A6 SUBMIT LEAVE#%u ret=0x%llx el=%llu ms",
+                n, ret, (unsigned long long)glkElapsedMs());
+        glkA8Snapshot(n == 1 ? "submit1-post" : "submit2-post");
+    }
+    return ret;
 }
 
 // Tahap D: guard NULL.
@@ -2060,6 +2134,10 @@ static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
             gA6RingInitBase, gA6InitRingControl, gA6InitRingRegisters, gA6InitRingGpuVA,
             gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp, gA6CommitStamp,
             gA6SleepForStamp, gA6DequeueExecList, gA6PrepareExecList, gA6SubmitExecList);
+    // Tahap A8: bukti flag boot yang mempengaruhi jalur scheduler. Tanpa ini kita
+    // tidak bisa membedakan "preemption bukan penyebab" dari "flag tidak kebaca".
+    GLKKLOG("ring", "GLKGfx:   bootargs glkdump=%d glknofw=%d preemptoff=%d",
+            glkRingTimer ? 1 : 0, glkSkipFirmware ? 1 : 0, glkPreemptOff ? 1 : 0);
     if (base < 0xffff000000000000ULL) {
         GLKKLOG("ring", "GLKGfx:   mmio base tidak valid, dump dibatalkan");
         return;
@@ -2077,6 +2155,27 @@ static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
         { "GT_THREAD_STATUS(0x13805C)",          0x13805C },
         { "RC_SLEEP_PSMI_CONTROL(0x2050)",       0x2050 },
         { "RING_MODE/GFX_MODE(0x229C)",          0x229C },
+        // Tahap A8: offset & nama dari laporan Apple sendiri
+        // (D:\Kernel_2026-12-06-044454_*.gpuRestart). Semua direct MMIO.
+        { "RCS_EXECLIST_STATUS(0x2234)",         0x2234 },
+        { "RCS_ELST0(0x2250)",                   0x2250 },
+        { "RCS_ELST1(0x2260)",                   0x2260 },
+        { "RCS_CCID(0x2180)",                    0x2180 },
+        { "BB_STATE(0x2110)",                    0x2110 },
+        { "BB_ADDR(0x2140)",                     0x2140 },
+        { "BB_ADDR_UDW(0x2168)",                 0x2168 },
+        { "BB_PREEMPT_ADDR(0x2148)",             0x2148 },
+        { "FAULT_REG(0x4094)",                   0x4094 },
+        { "RENDER_CTX_SIZE(0x21A0)",             0x21A0 },
+        { "RENDER_CTX_AS_OFFSET(0x21A4)",        0x21A4 },
+        { "PDP0_LO(0x2270)",                     0x2270 },
+        { "PDP0_HI(0x2274)",                     0x2274 },
+        { "PDP1_LO(0x2278)",                     0x2278 },
+        { "PDP1_HI(0x227C)",                     0x227C },
+        { "PDP2_LO(0x2280)",                     0x2280 },
+        { "PDP2_HI(0x2284)",                     0x2284 },
+        { "PDP3_LO(0x2288)",                     0x2288 },
+        { "PDP3_HI(0x228C)",                     0x228C },
         { "FW_ACK_render(0xD84)",                0xD84  },
         { "FW_ACK_media (0xD88)",                0xD88  },
         { "FW_REQ_render(0xA278)",               0xA278 },
@@ -2087,6 +2186,49 @@ static void dumpRingOnce(uint64_t thisPtr, const char *reason) {
         GLKKLOG("ring", "GLKGfx:   %s = 0x%x", regs[i].name, v);
     }
     GLKKLOG("ring", "GLKGfx: ===== END HANG DUMP =====");
+}
+
+// Tahap A8: snapshot ringkas state execlist/context/batch. Dipanggil dari titik
+// LIVE (submitExecList & sleepForStamp pertama), jadi nilainya bukan post-reset.
+// Semua offset dari laporan Apple (Kernel_2026-12-06-044454_*.gpuRestart):
+//   0x2234 RCS_EXECLIST_STATUS, 0x2250 RCS_ELST0, 0x2260 RCS_ELST1,
+//   0x2180 RCS_CCID, 0x2110 BB_STATE, 0x2140 BB_ADDR, 0x2168 BB_ADDR_UDW,
+//   0x2148 BB_PREEMPT_ADDR, 0x4094 FAULT_REG, 0x21A0 RENDER_CTX_SIZE,
+//   0x21A4 RENDER_CTX_AS_OFFSET, 0x2068 IPEHR, 0x206C INSTDONE_1,
+//   0x2030/0x2034/0x2038/0x203C RING_TAIL/HEAD/START/CTL.
+// Hanya baca MMIO langsung; tidak menulis, tidak memanggil SafeRead.
+static void glkA8Snapshot(const char *tag) {
+    uint64_t base = gMmioBase;
+    if (base < 0xffff000000000000ULL) {
+        GLKKLOG("a8", "GLKGfx: A8 %s mmio=invalid", tag ? tag : "?");
+        return;
+    }
+    const uint32_t status = *reinterpret_cast<volatile uint32_t *>(base + 0x2234);
+    const uint32_t elst0  = *reinterpret_cast<volatile uint32_t *>(base + 0x2250);
+    const uint32_t elst1  = *reinterpret_cast<volatile uint32_t *>(base + 0x2260);
+    const uint32_t ccid   = *reinterpret_cast<volatile uint32_t *>(base + 0x2180);
+    const uint32_t bbs    = *reinterpret_cast<volatile uint32_t *>(base + 0x2110);
+    const uint32_t bba    = *reinterpret_cast<volatile uint32_t *>(base + 0x2140);
+    const uint32_t bbau   = *reinterpret_cast<volatile uint32_t *>(base + 0x2168);
+    const uint32_t bbp    = *reinterpret_cast<volatile uint32_t *>(base + 0x2148);
+    const uint32_t fault  = *reinterpret_cast<volatile uint32_t *>(base + 0x4094);
+    const uint32_t csz    = *reinterpret_cast<volatile uint32_t *>(base + 0x21A0);
+    const uint32_t coff   = *reinterpret_cast<volatile uint32_t *>(base + 0x21A4);
+    const uint32_t ip     = *reinterpret_cast<volatile uint32_t *>(base + 0x2068);
+    const uint32_t inst   = *reinterpret_cast<volatile uint32_t *>(base + 0x206C);
+    const uint32_t tail   = *reinterpret_cast<volatile uint32_t *>(base + 0x2030);
+    const uint32_t head   = *reinterpret_cast<volatile uint32_t *>(base + 0x2034);
+    const uint32_t start  = *reinterpret_cast<volatile uint32_t *>(base + 0x2038);
+    const uint32_t ctl    = *reinterpret_cast<volatile uint32_t *>(base + 0x203C);
+
+    GLKKLOG("a8", "GLKGfx: A8 %s elstat=0x%x elst0=0x%x elst1=0x%x ccid=0x%x",
+            tag, status, elst0, elst1, ccid);
+    GLKKLOG("a8", "GLKGfx: A8 %s bbstate=0x%x bbaddr=0x%x bbau=0x%x bbpre=0x%x fault=0x%x",
+            tag, bbs, bba, bbau, bbp, fault);
+    GLKKLOG("a8", "GLKGfx: A8 %s ctxsize=0x%x ctxoff=0x%x ipehr=0x%x instdone=0x%x",
+            tag, csz, coff, ip, inst);
+    GLKKLOG("a8", "GLKGfx: A8 %s ring tail=0x%x head=0x%x start=0x%x ctl=0x%x el=%llu ms",
+            tag, tail, head, start, ctl, (unsigned long long)glkElapsedMs());
 }
 
 // Tahap E: rate-limited. Sebelumnya logHook/logRet tanpa batas → boot 12/01
