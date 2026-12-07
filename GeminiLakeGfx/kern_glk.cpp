@@ -118,6 +118,17 @@
 //          (n=1/2/10/100/1k/10k/100k) untuk melihat apakah ELST/RING_HEAD
 //          bergerak sebelum hang. Juga mencetak apakah -disablegfxpreemption
 //          benar-benar ada di boot-args (preemptoff=). Tidak menulis MMIO.
+// Tahap A9: instrumentasi tahan-throttle. Temuan A8b: kprintf membuang burst
+//          (26 baris hilang antara #16->#17, dan di 04:44 nol baris 37.2-52.3
+//          padahal A6CNT rinit=2 dq=129585). Jadi:
+//          (a) heartbeat STAT dari hook (bukan thread), maks 1x/3 dtk, membaca
+//              counter memori + last enter/leave + last MMIO + caller SFW,
+//          (b) FWTRACE: caller offset SafeForceWake per ForceWakeMT (#1..#32),
+//          (c) dump thread dijalankan tanpa syarat -glkdump dan mencetak
+//              A5CNT/A6CNT + FWTRACE (tetap tanpa MMIO baru),
+//          (d) dump delay diperpanjang sampai 90 dtk (jendela restart 50 dtk).
+//          Semua tetap observe-only: tidak ada tulis MMIO, tidak ada perubahan
+//          nilai balik wrapper.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -547,9 +558,10 @@ static const uint32_t kRdLogCap = 120;
 static const uint32_t kWrLogCap = 120;
 static const uint32_t kFwLogCap = 40;
 
-static const uint32_t kDumpDelayMs[] = { 4000, 9000, 15000, 21000, 30000 };
+static const uint32_t kDumpDelayMs[] = { 4000, 9000, 15000, 21000, 30000, 45000, 60000, 90000 };
 static const char * const kDumpLabels[] = {
-    "thread+4s", "thread+9s", "thread+15s", "thread+21s", "thread+30s"
+    "thread+4s", "thread+9s", "thread+15s", "thread+21s", "thread+30s",
+    "thread+45s", "thread+60s", "thread+90s"
 };
 
 // Tahap I: dump register ring saat hang (direct MMIO, tanpa forcewake)
@@ -571,9 +583,93 @@ static inline uint64_t glkElapsedMs() {
     return now > gAccelSeenNs ? (now - gAccelSeenNs) / 1000000ULL : 0;
 }
 
+// ============================================================
+// Tahap A9: heartbeat STAT. kprintf membuang burst, jadi counter dibaca dari
+// memori dan dicetak maksimal 1x per 3 dtk dari dalam hook driver sendiri.
+// Tidak ada MMIO baru: semua nilai berasal dari wrapper yang sudah jalan.
+// ============================================================
+static uint64_t gLastStatusEl = 0;
+static uint32_t gStatCount    = 0;
+static const char *gLastEnter = "-";
+static uint64_t gLastEnterEl  = 0;
+static const char *gLastLeave = "-";
+static uint64_t gLastLeaveEl  = 0;
+static uint64_t gLastWReg = 0, gLastWVal = 0, gLastWEl = 0;
+static uint64_t gLastRReg = 0, gLastRVal = 0, gLastREl = 0;
+static uint32_t gSfwOffValid = 0;
+static uint64_t gSfwOff = 0;
+
+// Tahap A9: caller SafeForceWake untuk tiap ForceWakeMT (#1..#32).
+// gSfwOff diisi wrapSafeForceWake tepat sebelum memanggil orig, sehingga saat
+// wrapForceWakeMT dieksekusi (di dalam orig) nilainya adalah pemanggil NYATA
+// (bukan 0xfa27 yang selalu menunjuk SafeForceWakeEbj).
+// mt = return address ForceWakeMT (harus 0xfa27 = call site di SafeForceWakeEbj),
+// off = caller NYATA SafeForceWake (diisi wrapSafeForceWake sebelum orig).
+struct FwTraceSlot { uint32_t n; uint32_t en; uint64_t off; uint64_t mt; uint64_t el; };
+static const uint32_t kFwTraceMax = 32;
+static FwTraceSlot gFwTrace[kFwTraceMax];
+static uint32_t    gFwTraceN = 0;
+
+static inline void glkMarkEnter(const char *name) {
+    gLastEnter = name; gLastEnterEl = glkElapsedMs();
+}
+static inline void glkMarkLeave(const char *name) {
+    gLastLeave = name; gLastLeaveEl = glkElapsedMs();
+}
+
+static void glkStatus(const char *where) {
+    if (!gAccelSeenNs) return;
+    uint64_t el = glkElapsedMs();
+    if (el < gLastStatusEl + 3000) return;
+    gLastStatusEl = el;
+    ++gStatCount;
+    GLKKLOG("stat", "GLKGfx: STAT #%u t=%llu at=%s enter=%s@%llu leave=%s@%llu fw=%u sfwoff=0x%llx/%u W=0x%llx:0x%llx@%llu R=0x%llx:0x%llx@%llu",
+            gStatCount, (unsigned long long)el, where, gLastEnter,
+            (unsigned long long)gLastEnterEl, gLastLeave,
+            (unsigned long long)gLastLeaveEl, fwCallCount,
+            (unsigned long long)gSfwOff, gSfwOffValid,
+            (unsigned long long)gLastWReg, (unsigned long long)gLastWVal,
+            (unsigned long long)gLastWEl, (unsigned long long)gLastRReg,
+            (unsigned long long)gLastRVal, (unsigned long long)gLastREl);
+    GLKKLOG("stat", "GLKGfx: STATCNT A4 cs=%u guc=%u ring=%u gld=%u | A5 sub=%u bb=%u ws=%u beg=%u end=%u cmp=%u prep=%u qkmd=%u swc=%u swd=%u ringen=%u ringdis=%u | A6 rinit=%u rctl=%u rregs=%u rgpuva=%u rtail=%u wd=%u ws=%u cs=%u slp=%u dq=%u prep=%u sub=%u",
+            gA4CsInitCalls, gA4GuCInitCalls, gA4RingInitCalls, gA4GuCLoadCalls,
+            gA5SubToRing, gA5SubBatch, gA5WriteStamp, gA5BeginExec, gA5EndExec,
+            gA5Complete, gA5PrepQ, gA5SubmitQ, gA5SwCtxCreate, gA5SwCtxDestroy,
+            gA5RingEn, gA5RingDis,
+            gA6RingInitBase, gA6InitRingControl, gA6InitRingRegisters,
+            gA6InitRingGpuVA, gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp,
+            gA6CommitStamp, gA6SleepForStamp, gA6DequeueExecList,
+            gA6PrepareExecList, gA6SubmitExecList);
+}
+
 // Tahap N: cache hasil hook driver (count + lastRet) supaya tetap terbaca
 // walaupun baris init awal sudah ter-evict dari log.
 static void dumpHookCache();
+
+// Tahap A9: dipakai dump thread (counter memori, tanpa MMIO).
+static void dumpA5A6Counters() {
+    GLKKLOG("ring", "GLKGfx:   A5CNT sub=%u bb=%u ws=%u beg=%u end=%u cmp=%u prep=%u qkmd=%u swc=%u swd=%u ringen=%u ringdis=%u",
+            gA5SubToRing, gA5SubBatch, gA5WriteStamp, gA5BeginExec, gA5EndExec,
+            gA5Complete, gA5PrepQ, gA5SubmitQ, gA5SwCtxCreate, gA5SwCtxDestroy,
+            gA5RingEn, gA5RingDis);
+    GLKKLOG("ring", "GLKGfx:   A6CNT rinit=%u rctl=%u rregs=%u rgpuva=%u rtail=%u wd=%u ws=%u cs=%u slp=%u dq=%u prep=%u sub=%u",
+            gA6RingInitBase, gA6InitRingControl, gA6InitRingRegisters,
+            gA6InitRingGpuVA, gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp,
+            gA6CommitStamp, gA6SleepForStamp, gA6DequeueExecList,
+            gA6PrepareExecList, gA6SubmitExecList);
+}
+
+static void dumpFwTrace() {
+    GLKKLOG("ring", "GLKGfx: --- FWTRACE (%u entri) ---", gFwTraceN);
+    for (uint32_t i = 0; i < gFwTraceN; ++i) {
+        GLKKLOG("ring", "GLKGfx:   FW #%u en=%u sfw=0x%llx mt=0x%llx el=%llu ms",
+                gFwTrace[i].n, gFwTrace[i].en,
+                (unsigned long long)gFwTrace[i].off,
+                (unsigned long long)gFwTrace[i].mt,
+                (unsigned long long)gFwTrace[i].el);
+        IOSleep(20);   // beri jarak supaya tidak kena throttle kprintf
+    }
+}
 
 static void glkDumpThreadFunc(void *arg) {
     uint64_t thisPtr = reinterpret_cast<uint64_t>(arg);
@@ -582,6 +678,11 @@ static void glkDumpThreadFunc(void *arg) {
     GLKKLOG("ring", "GLKGfx: dump thread START this=0x%llx ring=%d fwprobe=%d trace=%d",
            thisPtr, glkRingTimer ? 1 : 0, glkFwProbe ? 1 : 0, glkTrace ? 1 : 0);
 
+    // Tahap A9: kalau thread dibuat sebelum accelerator terlihat, tunggu dulu
+    // (maks 120 dtk) supaya step 4/9/... tetap relatif ke accelerator.
+    for (uint32_t w = 0; w < 1200 && !gAccelSeenNs; ++w)
+        IOSleep(100);
+
     // Tick 1-3 s: memisahkan "thread tidak jalan" dari "sistem mati <4 s".
     for (uint32_t s = 1; s <= 3; ++s) {
         IOSleep(1000);
@@ -589,7 +690,7 @@ static void glkDumpThreadFunc(void *arg) {
                (unsigned long long)glkElapsedMs());
     }
 
-    // Dump pada 4/9/15/21/30 s sejak accelerator pertama terlihat.
+    // Dump pada 4/9/15/21/30/45/60/90 s sejak accelerator pertama terlihat.
     for (uint32_t i = 0; i < arrsize(kDumpDelayMs); ++i) {
         uint64_t el = glkElapsedMs();
         if (el < kDumpDelayMs[i])
@@ -598,19 +699,25 @@ static void glkDumpThreadFunc(void *arg) {
         gDumpStep = i;
         GLKKLOG("ring", "GLKGfx: thread dump step=%u (%s) elapsed=%llu ms", i,
                kDumpLabels[i], (unsigned long long)glkElapsedMs());
-        // Tahap O: thread TIDAK lagi membaca MMIO. Tujuannya hanya membuktikan
-        // kernel masih hidup; read MMIO dari konteks ini bisa ikut memicu wedge.
-        // Cache dicetak di step pertama & terakhir saja (25 baris x 5 = banjir).
-        if (i == 0 || i == arrsize(kDumpDelayMs) - 1)
+        // Tahap O: thread TIDAK membaca MMIO. Tahap A9: cetak counter memori
+        // tiap step; FWTRACE + hook cache hanya di step pertama (sekali).
+        dumpA5A6Counters();
+        if (i == 0) {
+            dumpFwTrace();
+            dumpHookCache();
+        }
+        if (i == arrsize(kDumpDelayMs) - 1)
             dumpHookCache();
     }
     gDumpThread = nullptr;
 }
 
 static inline void glkStartDumpThreadIfNeeded(uint64_t thisPtr) {
-    if (!glkRingTimer || gDumpThreadStarted) return;
-    // Maksimal 3 percobaan: init plugin, processKext, forcewake pertama.
-    if (gDumpThreadAttempts >= 3) return;
+    // Tahap A9: TIDAK lagi bergantung pada -glkdump. Thread hanya mencetak
+    // counter memori (tanpa MMIO), jadi aman dijalankan di semua boot.
+    if (gDumpThreadStarted) return;
+    // Maksimal 5 percobaan: init plugin, processKext, forcewake pertama, dst.
+    if (gDumpThreadAttempts >= 5) return;
     ++gDumpThreadAttempts;
     gDumpThread = IOCreateThread(glkDumpThreadFunc, reinterpret_cast<void *>(thisPtr));
     if (gDumpThread)
@@ -832,6 +939,10 @@ void GLKGfx::init() {
            glkPreemptOff ? "present" : "absent",
            glkPreemptOff ? "OFF" : "default/ON");
 
+    // Tahap A9: penanda build. Kalau baris ini tidak muncul, binary lama yang
+    // terpasang. Tidak bergantung boot-arg apa pun.
+    GLKKLOG("init", "GLKGfx: BUILD A9 observe-only (STAT 1x/3s + dump thread tanpa -glkdump + FWTRACE sfw/mt)");
+
     // Daftarkan callback load — panic kalau gagal (plugin tidak bisa lanjut)
     lilu.onKextLoadForce(&kextSKL, 1,
         [](void *user, KernelPatcher &patcher, size_t index,
@@ -847,8 +958,8 @@ void GLKGfx::init() {
     // mencetak START sebelum kernel macet. thisPtr=0 karena thread hanya
     // mencetak log/cache (tidak membaca MMIO). Kalau gagal, processKext
     // mencoba sekali lagi.
-    if (glkRingTimer)
-        glkStartDumpThreadIfNeeded(0);
+    // Tahap A9: tidak lagi bergantung -glkdump; thread hanya cetak counter memori.
+    glkStartDumpThreadIfNeeded(0);
 }
 
 bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
@@ -1059,8 +1170,8 @@ bool GLKGfx::processKext(KernelPatcher &patcher, size_t index,
     // Tahap A: buat thread dump lebih awal. Init plugin sudah mencobanya;
     // pemanggilan ini hanya jaring pengaman kalau percobaan itu gagal.
     // thisPtr=0 karena thread hanya mencetak log/cache (tidak lagi membaca MMIO).
-    if (glkRingTimer)
-        glkStartDumpThreadIfNeeded(0);
+    // Tahap A9: tidak lagi bergantung -glkdump.
+    glkStartDumpThreadIfNeeded(0);
     return true;
 }
 
@@ -1089,11 +1200,14 @@ static void a5LogInit(const char *name, uint32_t n, bool enter,
 uint64_t GLKGfx::wrapCSInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                             uint64_t a5, uint64_t a6) {
     ++gA4CsInitCalls;
+    glkMarkEnter("CSInit");
+    glkStatus("CSInit");
     a5LogInit("CSInit", gA4CsInitCalls, true, a1, 0);
     logHook("CSInit", a1, orgCSInit);
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgCSInit);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+    glkMarkLeave("CSInit");
     a5LogInit("CSInit", gA4CsInitCalls, false, a1, ret);
     logRet("CSInit", a1, ret);
     return ret;
@@ -1115,11 +1229,14 @@ uint64_t GLKGfx::wrapGuCInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 uint64_t GLKGfx::wrapRingInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                               uint64_t a5, uint64_t a6) {
     ++gA4RingInitCalls;
+    glkMarkEnter("RingInit");
+    glkStatus("RingInit");
     a5LogInit("RingInit", gA4RingInitCalls, true, a1, 0);
     logHook("RingInit", a1, orgRingInit);
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgRingInit);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+    glkMarkLeave("RingInit");
     a5LogInit("RingInit", gA4RingInitCalls, false, a1, ret);
     logRet("RingInit", a1, ret);
     return ret;
@@ -1167,6 +1284,10 @@ uint64_t GLKGfx::wrapGuCLoadBin(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
 // ------------------------------------------------------------
 uint64_t GLKGfx::wrapSafeWrite32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6) {
+    // Tahap A9: catat MMIO terakhir + heartbeat (tanpa mengubah perilaku).
+    gLastWReg = a2; gLastWVal = a3; gLastWEl = glkElapsedMs();
+    glkMarkEnter("W32");
+    glkStatus("W32");
     // Tahap O: SEMUA tulis MMIO dicatat (pre-orig) supaya akses terakhir
     // sebelum hang tersimpan di kprintf. Dibatasi kWrLogCap baris.
     if (glkRingTimer && gAccelSeenNs && gWrLogCount < kWrLogCap) {
@@ -1197,6 +1318,10 @@ uint64_t GLKGfx::wrapSafeWrite32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
 
 uint64_t GLKGfx::wrapSafeRead32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                 uint64_t a5, uint64_t a6) {
+    // Tahap A9: catat MMIO terakhir + heartbeat (tanpa mengubah perilaku).
+    gLastRReg = a2; gLastREl = glkElapsedMs();
+    glkMarkEnter("R32");
+    glkStatus("R32");
     // Tahap O: cetak offset SEBELUM panggilan asli. Kalau read tidak pernah
     // kembali, baris PRE inilah yang terakhir terlihat -> register yang macet.
     bool logRd = (glkRingTimer && gAccelSeenNs && gRdLogCount < kRdLogCap);
@@ -1210,6 +1335,7 @@ uint64_t GLKGfx::wrapSafeRead32(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgSafeRead32);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+    gLastRVal = ret;
 
     if (logRd)
         GLKKLOG("mmio", "GLKGfx: R32[#%u] reg=0x%llx -> 0x%llx POST",
@@ -1290,6 +1416,17 @@ static void glkA3FwSnapshot(uint32_t n, uint64_t thisPtr, uint64_t en,
 uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                  uint64_t a5, uint64_t a6) {
     ++fwCallCount;
+    // Tahap A9: heartbeat + rekam caller SafeForceWake NYATA untuk MT ini.
+    glkMarkEnter("FWMT");
+    glkStatus("FWMT");
+    if (gFwTraceN < kFwTraceMax) {
+        uint64_t mtRA = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+        bool mtIn = (gSklBase != 0) && (mtRA >= gSklBase) && (mtRA < gSklEnd);
+        FwTraceSlot *t = &gFwTrace[gFwTraceN++];
+        t->n = fwCallCount; t->en = (uint32_t)a2;
+        t->off = gSfwOff; t->mt = mtIn ? (mtRA - gSklBase) : 0;
+        t->el = glkElapsedMs();
+    }
     bool wantLog = (fwCallCount <= 10);
 
     // Tahap A3: laporan status route ditunda sampai panggilan pertama yang
@@ -1524,6 +1661,11 @@ uint64_t GLKGfx::wrapSafeForceWake(uint64_t a1, uint64_t a2, uint64_t a3, uint64
     bool inSkl = (gSklBase != 0) && (ra >= gSklBase) && (ra < gSklEnd);
     uint64_t off = inSkl ? (ra - gSklBase) : 0;
 
+    // Tahap A9: simpan caller NYATA; dibaca wrapForceWakeMT (dipanggil dari
+    // dalam orig di bawah) untuk FWTRACE.
+    gSfwOff = off;
+    gSfwOffValid = inSkl ? 1 : 0;
+
     // Baca refcount SEBELUM fungsi asli. Hanya panggilan transisi 0->1 / 1->0
     // yang memanggil Multithreaded, jadi panggilan itulah yang wajib tercatat
     // walau total panggilan besar. 32 panggilan pertama tetap dicatat semua
@@ -1670,6 +1812,9 @@ uint64_t GLKGfx::wrapSafeForceWakeBool(uint64_t a1, uint64_t a2, uint64_t a3, ui
 // ------------------------------------------------------------
 static void a5Log(const char *tag, uint32_t n, uint64_t a1, uint64_t a2,
                   uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
+    // Tahap A9: heartbeat + penanda enter (dipanggil di setiap wrapper A5).
+    glkMarkEnter(tag);
+    glkStatus(tag);
     if (!glkRingTimer || !gAccelSeenNs) return;
     if (n > kA5PerFnCap || gA5LogTotal >= kA5LogTotalCap) return;
     ++gA5LogTotal;
@@ -1807,6 +1952,9 @@ static uint64_t runA6(const char *name, uint32_t *counter, uint32_t cap,
                       uint64_t a4, uint64_t a5, uint64_t a6) {
     ++(*counter);
     uint32_t n = *counter;
+    // Tahap A9: heartbeat (maks 1x/3 dtk) + penanda enter/leave.
+    glkMarkEnter(name);
+    glkStatus(name);
     // Tahap A7: first-hit TANPA syarat -glkdump/gAccelSeenNs. Kalau hook benar-
     // benar dipanggil, minimal satu baris ini muncul (walau nanti ter-evict,
     // A6BOOTSUM di #17 tetap menyimpan angkanya).
@@ -1820,6 +1968,7 @@ static uint64_t runA6(const char *name, uint32_t *counter, uint32_t cap,
                 name, n, a1, a2, a3, a4, (unsigned long long)glkElapsedMs());
     }
     uint64_t ret = a5CallOrg(org, a1, a2, a3, a4, a5, a6);
+    glkMarkLeave(name);
     if (want)
         GLKKLOG("a6", "GLKGfx: A6 %s LEAVE #%u ret=0x%llx el=%llu ms",
                 name, n, ret, (unsigned long long)glkElapsedMs());
@@ -1924,6 +2073,9 @@ uint64_t GLKGfx::wrapA6DequeueExecList(uint64_t a1, uint64_t a2, uint64_t a3, ui
                                        uint64_t a5, uint64_t a6) {
     ++gA6DequeueExecList;
     uint32_t n = gA6DequeueExecList;
+    // Tahap A9: heartbeat + penanda enter/leave (jalur paling panas).
+    glkMarkEnter("DQ");
+    glkStatus("DQ");
     const char *tag = nullptr;
     if      (n == 1)      tag = "deq1";
     else if (n == 2)      tag = "deq2";
@@ -1938,6 +2090,7 @@ uint64_t GLKGfx::wrapA6DequeueExecList(uint64_t a1, uint64_t a2, uint64_t a3, ui
         glkA8Snapshot(tag);
     }
     uint64_t ret = a5CallOrg(orgA6DequeueExecList, a1, a2, a3, a4, a5, a6);
+    glkMarkLeave("DQ");
     if (tag)
         GLKKLOG("a6", "GLKGfx: A6 DQ #%u ret=0x%llx el=%llu ms",
                 n, ret, (unsigned long long)glkElapsedMs());
