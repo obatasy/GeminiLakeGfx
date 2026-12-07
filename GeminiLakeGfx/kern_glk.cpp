@@ -129,6 +129,14 @@
 //          (d) dump delay diperpanjang sampai 90 dtk (jendela restart 50 dtk).
 //          Semua tetap observe-only: tidak ada tulis MMIO, tidak ada perubahan
 //          nilai balik wrapper.
+// Tahap A9b: hasil boot A9 (07/12) -> nol baris A9 sama sekali, kprintf berhenti
+//          tepat di A6BOOTSUM (35.158) padahal os_log lanjut sampai freeze
+//          (~08:39:43). Jadi A9b menambah jalur os_log (SYSLOG) yang tidak
+//          memakai lock kprintf, plus bukti status thread di A6BOOTSUM:
+//          thr= (IOCreateThread non-null), att= (percobaan), alive= (thread
+//          benar-benar mulai), ticks= (step yang sudah jalan). SYSLOG juga
+//          dicetak tepat setelah A6BOOTSUM untuk menguji apakah thread init
+//          kembali dari kprintf atau macet di dalamnya.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -599,6 +607,11 @@ static uint64_t gLastRReg = 0, gLastRVal = 0, gLastREl = 0;
 static uint32_t gSfwOffValid = 0;
 static uint64_t gSfwOff = 0;
 
+// Tahap A9b: bukti hidup thread dump, dibaca dari hook (A6BOOTSUM/STAT) supaya
+// tidak bergantung pada kprintf dari thread itu sendiri.
+static volatile uint32_t gThreadAlive = 0;
+static volatile uint32_t gThreadTicks = 0;
+
 // Tahap A9: caller SafeForceWake untuk tiap ForceWakeMT (#1..#32).
 // gSfwOff diisi wrapSafeForceWake tepat sebelum memanggil orig, sehingga saat
 // wrapForceWakeMT dieksekusi (di dalam orig) nilainya adalah pemanggil NYATA
@@ -640,6 +653,14 @@ static void glkStatus(const char *where) {
             gA6InitRingGpuVA, gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp,
             gA6CommitStamp, gA6SleepForStamp, gA6DequeueExecList,
             gA6PrepareExecList, gA6SubmitExecList);
+    // Tahap A9b: jalur os_log, tidak memakai lock kprintf. Kalau baris ini
+    // muncul sementara kprintf diam, berarti kprintf yang macet, bukan driver.
+    SYSLOG("stat", "GLKGfx: SYSSTAT #%u t=%llu at=%s alive=%u ticks=%u enter=%s@%llu leave=%s@%llu A6 rinit=%u rctl=%u rregs=%u rtail=%u wd=%u ws=%u cs=%u slp=%u dq=%u sub=%u",
+           gStatCount, (unsigned long long)el, where, gThreadAlive, gThreadTicks,
+           gLastEnter, (unsigned long long)gLastEnterEl, gLastLeave,
+           (unsigned long long)gLastLeaveEl, gA6RingInitBase, gA6InitRingControl,
+           gA6InitRingRegisters, gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp,
+           gA6CommitStamp, gA6SleepForStamp, gA6DequeueExecList, gA6SubmitExecList);
 }
 
 // Tahap N: cache hasil hook driver (count + lastRet) supaya tetap terbaca
@@ -673,10 +694,13 @@ static void dumpFwTrace() {
 
 static void glkDumpThreadFunc(void *arg) {
     uint64_t thisPtr = reinterpret_cast<uint64_t>(arg);
+    gThreadAlive = 1;
 
     // Baris pertama: bukti thread benar-benar dijadwalkan, sebelum MMIO apa pun.
     GLKKLOG("ring", "GLKGfx: dump thread START this=0x%llx ring=%d fwprobe=%d trace=%d",
            thisPtr, glkRingTimer ? 1 : 0, glkFwProbe ? 1 : 0, glkTrace ? 1 : 0);
+    SYSLOG("ring", "GLKGfx: SYSDUMP thread START this=0x%llx alive=%u",
+           thisPtr, gThreadAlive);
 
     // Tahap A9: kalau thread dibuat sebelum accelerator terlihat, tunggu dulu
     // (maks 120 dtk) supaya step 4/9/... tetap relatif ke accelerator.
@@ -688,6 +712,8 @@ static void glkDumpThreadFunc(void *arg) {
         IOSleep(1000);
         GLKKLOG("ring", "GLKGfx: dump thread tick %u s (el=%llu ms)", s,
                (unsigned long long)glkElapsedMs());
+        SYSLOG("ring", "GLKGfx: SYSDUMP tick %u s alive=%u ticks=%u",
+               s, gThreadAlive, gThreadTicks);
     }
 
     // Dump pada 4/9/15/21/30/45/60/90 s sejak accelerator pertama terlihat.
@@ -697,8 +723,12 @@ static void glkDumpThreadFunc(void *arg) {
             IOSleep((unsigned)(kDumpDelayMs[i] - el));
 
         gDumpStep = i;
+        ++gThreadTicks;
         GLKKLOG("ring", "GLKGfx: thread dump step=%u (%s) elapsed=%llu ms", i,
                kDumpLabels[i], (unsigned long long)glkElapsedMs());
+        SYSLOG("ring", "GLKGfx: SYSDUMP step=%u (%s) el=%llu alive=%u ticks=%u A6 rinit=%u dq=%u sub=%u",
+               i, kDumpLabels[i], (unsigned long long)glkElapsedMs(), gThreadAlive,
+               gThreadTicks, gA6RingInitBase, gA6DequeueExecList, gA6SubmitExecList);
         // Tahap O: thread TIDAK membaca MMIO. Tahap A9: cetak counter memori
         // tiap step; FWTRACE + hook cache hanya di step pertama (sekali).
         dumpA5A6Counters();
@@ -939,9 +969,10 @@ void GLKGfx::init() {
            glkPreemptOff ? "present" : "absent",
            glkPreemptOff ? "OFF" : "default/ON");
 
-    // Tahap A9: penanda build. Kalau baris ini tidak muncul, binary lama yang
+    // Tahap A9/A9b: penanda build. Kalau baris ini tidak muncul, binary lama yang
     // terpasang. Tidak bergantung boot-arg apa pun.
-    GLKKLOG("init", "GLKGfx: BUILD A9 observe-only (STAT 1x/3s + dump thread tanpa -glkdump + FWTRACE sfw/mt)");
+    GLKKLOG("init", "GLKGfx: BUILD A9B observe-only (STAT 1x/3s + SYSLOG + thr/alive di A6BOOTSUM + FWTRACE sfw/mt)");
+    SYSLOG("init", "GLKGfx: SYSBUILD A9B observe-only");
 
     // Daftarkan callback load — panic kalau gagal (plugin tidak bisa lanjut)
     lilu.onKextLoadForce(&kextSKL, 1,
@@ -1533,11 +1564,17 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         // di #17 (~36.8 s) sehingga pasti tertangkap unified log. Kalau semua nol,
         // 12 hook A6 memang tidak pernah dipanggil sebelum #17. Kalau ada yang >0,
         // hook jalan tetapi log individual-nya ter-gate gAccelSeenNs/-glkdump.
-        GLKKLOG("fwake", "GLKGfx: A6BOOTSUM glkdump=%d glknofw=%d preemptoff=%d rinit=%u rctl=%u rregs=%u rgpuva=%u rtail=%u wd=%u ws=%u cs=%u slp=%u dq=%u prep=%u sub=%u",
+        GLKKLOG("fwake", "GLKGfx: A6BOOTSUM glkdump=%d glknofw=%d preemptoff=%d thr=%u att=%u alive=%u ticks=%u rinit=%u rctl=%u rregs=%u rgpuva=%u rtail=%u wd=%u ws=%u cs=%u slp=%u dq=%u prep=%u sub=%u",
                 glkRingTimer ? 1 : 0, glkSkipFirmware ? 1 : 0, glkPreemptOff ? 1 : 0,
+                gDumpThread ? 1 : 0, gDumpThreadAttempts, gThreadAlive, gThreadTicks,
                 gA6RingInitBase, gA6InitRingControl, gA6InitRingRegisters, gA6InitRingGpuVA,
                 gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp, gA6CommitStamp,
                 gA6SleepForStamp, gA6DequeueExecList, gA6PrepareExecList, gA6SubmitExecList);
+        // Tahap A9b: baris os_log tepat SETELAH kprintf terakhir. Kalau ini
+        // muncul, thread init kembali dari kprintf (bukan macet di console lock).
+        SYSLOG("fwake", "GLKGfx: A9B POSTSUM thr=%u att=%u alive=%u ticks=%u rinit=%u dq=%u sub=%u",
+               gDumpThread ? 1 : 0, gDumpThreadAttempts, gThreadAlive, gThreadTicks,
+               gA6RingInitBase, gA6DequeueExecList, gA6SubmitExecList);
     }
 
     // Tahap M: catat waktu + cache base MMIO sekali. Timer IOTimerEventSource
