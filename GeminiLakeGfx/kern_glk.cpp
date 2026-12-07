@@ -137,6 +137,16 @@
 //          benar-benar mulai), ticks= (step yang sudah jalan). SYSLOG juga
 //          dicetak tepat setelah A6BOOTSUM untuk menguji apakah thread init
 //          kembali dari kprintf atau macet di dalamnya.
+// Tahap A10: hasil cold boot A9b (09:34) -> instrumentasi A9b TERBUKTI jalan
+//          (A9B POSTSUM muncul, alive=1, ticks=8, rinit=2, sub=1, dq jutaan),
+//          tetapi gpu_stamp tetap 0 di 69 sampel (~4m50s) -> GPU tidak pernah
+//          menyelesaikan submission. FAKTA lain: SYSLOG Lilu = IOLog
+//          (Lilu/Sources/kern_util.cpp), jadi A9b tidak menambah jalur log.
+//          A10 mengganti SYSSTAT yang duplikat dengan A10SNAP: snapshot
+//          read-only register ring render (tail/head/start/ctl/acthd/instdone/
+//          ipehr) + execlist (ecs/elst0/elst1) + GT thread status + FW ack,
+//          dicetak 1x/3 dtk dari hook. Tujuan: apakah HEAD/ACTHD bergerak.
+//          Tetap observe-only: hanya read MMIO.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -630,6 +640,54 @@ static inline void glkMarkLeave(const char *name) {
     gLastLeave = name; gLastLeaveEl = glkElapsedMs();
 }
 
+// ============================================================
+// Tahap A10: snapshot register ring/execlist LIVE (read-only, direct MMIO).
+// Tujuan: membedakan "GPU mengeksekusi ring" dari "GPU diam" pada cold boot A9b,
+// yang sudah submit (sub=1, dq jutaan) tetapi gpu_stamp tetap 0.
+//
+// Sumber offset (JANGAN diubah tanpa verifikasi ulang):
+//   i915_reg.h v5.10:
+//     RENDER_RING_BASE = 0x02000                      (baris 2496)
+//     RING_TAIL(base)  = base + 0x30                  (baris 2508)
+//     RING_HEAD(base)  = base + 0x34                  (baris 2509)
+//     RING_START(base) = base + 0x38                  (baris 2510)
+//     RING_CTL(base)   = base + 0x3c                  (baris 2511)
+//     RING_VALID       = 0x1 (bit0 RING_CTL)          (baris 2601)
+//     RING_IPEHR(base) = base + 0x68                  (baris 2669)
+//     RING_INSTDONE    = base + 0x6c                  (baris 2678)
+//     RING_ACTHD(base) = base + 0x74                  (baris 2584)
+//     GEN6_GT_THREAD_STATUS_REG = 0x13805c            (baris 4044)
+//     FORCEWAKE_ACK_RENDER_GEN9 = 0x0D84              (baris 8963)
+//   Execlist 0x2234/0x2250/0x2260: nama & offset dari laporan Apple sendiri
+//     (Kernel_2026-12-06-044454_*.gpuRestart), sudah dipakai Tahap A8.
+// Hanya read; tidak menulis dan tidak mengubah perilaku driver.
+// ============================================================
+static void glkA10RingSnap(uint32_t n, uint64_t el, const char *where) {
+    uint64_t base = gMmioBase;
+    if (base < 0xffff000000000000ULL) {
+        GLKKLOG("ring", "GLKGfx: A10SNAP #%u t=%llu at=%s mmio=invalid",
+                n, (unsigned long long)el, where);
+        return;
+    }
+    uint32_t tail  = *reinterpret_cast<volatile uint32_t *>(base + 0x2030);
+    uint32_t head  = *reinterpret_cast<volatile uint32_t *>(base + 0x2034);
+    uint32_t start = *reinterpret_cast<volatile uint32_t *>(base + 0x2038);
+    uint32_t ctl   = *reinterpret_cast<volatile uint32_t *>(base + 0x203C);
+    uint32_t acthd = *reinterpret_cast<volatile uint32_t *>(base + 0x2074);
+    uint32_t instd = *reinterpret_cast<volatile uint32_t *>(base + 0x206C);
+    uint32_t ipehr = *reinterpret_cast<volatile uint32_t *>(base + 0x2068);
+    uint32_t ecs   = *reinterpret_cast<volatile uint32_t *>(base + 0x2234);
+    uint32_t elst0 = *reinterpret_cast<volatile uint32_t *>(base + 0x2250);
+    uint32_t elst1 = *reinterpret_cast<volatile uint32_t *>(base + 0x2260);
+    uint32_t gts   = *reinterpret_cast<volatile uint32_t *>(base + 0x13805C);
+    uint32_t fwack = *reinterpret_cast<volatile uint32_t *>(base + 0xD84);
+
+    GLKKLOG("ring", "GLKGfx: A10SNAP #%u t=%llu at=%s alive=%u ticks=%u dq=%u sub=%u rinit=%u | RING tail=0x%x head=0x%x start=0x%x ctl=0x%x acthd=0x%x instdone=0x%x ipehr=0x%x | EX ecs=0x%x e0=0x%x e1=0x%x | GTS=0x%x FWack=0x%x",
+            n, (unsigned long long)el, where, gThreadAlive, gThreadTicks,
+            gA6DequeueExecList, gA6SubmitExecList, gA6RingInitBase,
+            tail, head, start, ctl, acthd, instd, ipehr, ecs, elst0, elst1, gts, fwack);
+}
+
 static void glkStatus(const char *where) {
     if (!gAccelSeenNs) return;
     uint64_t el = glkElapsedMs();
@@ -653,14 +711,11 @@ static void glkStatus(const char *where) {
             gA6InitRingGpuVA, gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp,
             gA6CommitStamp, gA6SleepForStamp, gA6DequeueExecList,
             gA6PrepareExecList, gA6SubmitExecList);
-    // Tahap A9b: jalur os_log, tidak memakai lock kprintf. Kalau baris ini
-    // muncul sementara kprintf diam, berarti kprintf yang macet, bukan driver.
-    SYSLOG("stat", "GLKGfx: SYSSTAT #%u t=%llu at=%s alive=%u ticks=%u enter=%s@%llu leave=%s@%llu A6 rinit=%u rctl=%u rregs=%u rtail=%u wd=%u ws=%u cs=%u slp=%u dq=%u sub=%u",
-           gStatCount, (unsigned long long)el, where, gThreadAlive, gThreadTicks,
-           gLastEnter, (unsigned long long)gLastEnterEl, gLastLeave,
-           (unsigned long long)gLastLeaveEl, gA6RingInitBase, gA6InitRingControl,
-           gA6InitRingRegisters, gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp,
-           gA6CommitStamp, gA6SleepForStamp, gA6DequeueExecList, gA6SubmitExecList);
+    // Tahap A10: SYSLOG A9b DIHAPUS. FAKTA: SYSLOG Lilu = IOLog
+    // (Lilu/Sources/kern_util.cpp: lilu_os_log -> IOLog), jadi jalurnya sama
+    // dengan kprintf dan hanya menggandakan volume log. Penggantinya snapshot
+    // register ring/execlist LIVE tiap 3 dtk (read-only).
+    glkA10RingSnap(gStatCount, el, where);
 }
 
 // Tahap N: cache hasil hook driver (count + lastRet) supaya tetap terbaca
@@ -969,10 +1024,9 @@ void GLKGfx::init() {
            glkPreemptOff ? "present" : "absent",
            glkPreemptOff ? "OFF" : "default/ON");
 
-    // Tahap A9/A9b: penanda build. Kalau baris ini tidak muncul, binary lama yang
+    // Tahap A10: penanda build. Kalau baris ini tidak muncul, binary lama yang
     // terpasang. Tidak bergantung boot-arg apa pun.
-    GLKKLOG("init", "GLKGfx: BUILD A9B observe-only (STAT 1x/3s + SYSLOG + thr/alive di A6BOOTSUM + FWTRACE sfw/mt)");
-    SYSLOG("init", "GLKGfx: SYSBUILD A9B observe-only");
+    GLKKLOG("init", "GLKGfx: BUILD A10 observe-only (STAT 1x/3s + A10SNAP ring head/tail/execlist direct MMIO + thr/alive)");
 
     // Daftarkan callback load — panic kalau gagal (plugin tidak bisa lanjut)
     lilu.onKextLoadForce(&kextSKL, 1,
