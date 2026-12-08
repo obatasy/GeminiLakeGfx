@@ -147,6 +147,13 @@
 //          ipehr) + execlist (ecs/elst0/elst1) + GT thread status + FW ack,
 //          dicetak 1x/3 dtk dari hook. Tujuan: apakah HEAD/ACTHD bergerak.
 //          Tetap observe-only: hanya read MMIO.
+// Tahap A10b: hasil boot A10 (12/08 04:33) -> boot mati keras di t<=66 s
+//          (A9b sampai ~330 s), tanpa satu pun busy timeout, dan A10SNAP tetap
+//          tidak masuk unified log (kprintf). Karena glkStatus("FWMT") dipanggil
+//          SEBELUM ForceWakeMT acquire, A10SNAP bisa membaca GT saat tidur.
+//          A10b: baca hanya RING_CTL/TAIL/HEAD + ACTHD, hanya saat forcewake
+//          dipegang (hold>0 setelah orig), sampel t=60/120/180/240/300 s (maks 5),
+//          ENTER dicetak sebelum baca supaya titik hang diketahui. Tanpa tulis MMIO.
 // Merged from: kern_start.cpp + GLKGfx.hpp + GLKGfx.cpp
 
 #include <Headers/kern_api.hpp>
@@ -641,51 +648,58 @@ static inline void glkMarkLeave(const char *name) {
 }
 
 // ============================================================
-// Tahap A10: snapshot register ring/execlist LIVE (read-only, direct MMIO).
-// Tujuan: membedakan "GPU mengeksekusi ring" dari "GPU diam" pada cold boot A9b,
-// yang sudah submit (sub=1, dq jutaan) tetapi gpu_stamp tetap 0.
+// Tahap A10b: probe register ring MINIMAL, hanya saat forcewake DIPEGANG.
 //
-// Sumber offset (JANGAN diubah tanpa verifikasi ulang):
-//   i915_reg.h v5.10:
-//     RENDER_RING_BASE = 0x02000                      (baris 2496)
-//     RING_TAIL(base)  = base + 0x30                  (baris 2508)
-//     RING_HEAD(base)  = base + 0x34                  (baris 2509)
-//     RING_START(base) = base + 0x38                  (baris 2510)
-//     RING_CTL(base)   = base + 0x3c                  (baris 2511)
-//     RING_VALID       = 0x1 (bit0 RING_CTL)          (baris 2601)
-//     RING_IPEHR(base) = base + 0x68                  (baris 2669)
-//     RING_INSTDONE    = base + 0x6c                  (baris 2678)
-//     RING_ACTHD(base) = base + 0x74                  (baris 2584)
-//     GEN6_GT_THREAD_STATUS_REG = 0x13805c            (baris 4044)
-//     FORCEWAKE_ACK_RENDER_GEN9 = 0x0D84              (baris 8963)
-//   Execlist 0x2234/0x2250/0x2260: nama & offset dari laporan Apple sendiri
-//     (Kernel_2026-12-06-044454_*.gpuRestart), sudah dipakai Tahap A8.
-// Hanya read; tidak menulis dan tidak mengubah perilaku driver.
+// Kenapa A10 diganti: boot 2026-12-08 04:33 (A10) mati keras di t<=66 s,
+// padahal A9b bertahan sampai t~330 s. glkStatus("FWMT") dipanggil SEBELUM
+// ForceWakeMT acquire, jadi A10SNAP bisa membaca register GT saat GT tidur.
+// Tahap H sudah mencatat jebakan serupa: baca register tanpa forcewake bisa
+// macet. A10b karena itu:
+//   (a) hanya membaca saat gA10bFwHold > 0 (di-set setelah orig(en=1) kembali),
+//   (b) hanya 4 register: RING_CTL 0x203C, RING_TAIL 0x2030, RING_HEAD 0x2034,
+//       ACTHD 0x2074. Offset ini FAKTA dari laporan Apple sendiri
+//       (Kernel_2026-12-06-044454_*.gpuRestart: GFXREG_RING_BUFFER_PRB0_TAIL
+//       =0x2030, _HEAD=0x2034, RENDERDEBUG_ACTHD=0x2074, RING_CTRL=0x203c),
+//   (c) sampel di t=60/120/180/240/300 s (maks 5), lalu probe mati total,
+//   (d) ENTER dicetak SEBELUM baca; kalau layar berhenti di ENTER, artinya
+//       pembacaan MMIO itu sendiri yang menggantung.
+// Tetap tidak menulis MMIO dan tidak mengubah nilai balik driver.
 // ============================================================
-static void glkA10RingSnap(uint32_t n, uint64_t el, const char *where) {
+static volatile int32_t gA10bFwHold  = 0;   // >0 = forcewake dipegang driver
+static uint32_t         gA10bSamples = 0;
+static uint64_t         gA10bNextEl  = 60000; // ms sejak accelerator terlihat
+static bool             gA10bNoSampleLogged = false;
+static const uint32_t   kA10bMaxSamples = 5;
+static const uint64_t   kA10bStepMs     = 60000;
+
+static void glkA10bRingSnap(uint64_t thisPtr) {
+    if (!gAccelSeenNs || gA10bSamples >= kA10bMaxSamples) return;
+    // Kunci keselamatan: JANGAN sentuh GT kalau forcewake tidak dipegang.
+    if (gA10bFwHold <= 0) return;
+    uint64_t el = glkElapsedMs();
+    if (el < gA10bNextEl) return;
+
     uint64_t base = gMmioBase;
-    if (base < 0xffff000000000000ULL) {
-        GLKKLOG("ring", "GLKGfx: A10SNAP #%u t=%llu at=%s mmio=invalid",
-                n, (unsigned long long)el, where);
-        return;
-    }
+    if (base < 0xffff000000000000ULL && thisPtr >= 0xffff000000000000ULL)
+        base = *reinterpret_cast<volatile uint64_t *>(thisPtr + 0x11a8);
+    if (base < 0xffff000000000000ULL) return;
+
+    ++gA10bSamples;
+    gA10bNextEl = el + kA10bStepMs;
+    GLKKLOG("ring", "GLKGfx: A10B ENTER #%u t=%llu fw=%d alive=%u ticks=%u rinit=%u sub=%u dq=%u",
+            gA10bSamples, (unsigned long long)el, (int)gA10bFwHold,
+            gThreadAlive, gThreadTicks, gA6RingInitBase,
+            gA6SubmitExecList, gA6DequeueExecList);
+
+    uint32_t ctl   = *reinterpret_cast<volatile uint32_t *>(base + 0x203C);
     uint32_t tail  = *reinterpret_cast<volatile uint32_t *>(base + 0x2030);
     uint32_t head  = *reinterpret_cast<volatile uint32_t *>(base + 0x2034);
-    uint32_t start = *reinterpret_cast<volatile uint32_t *>(base + 0x2038);
-    uint32_t ctl   = *reinterpret_cast<volatile uint32_t *>(base + 0x203C);
     uint32_t acthd = *reinterpret_cast<volatile uint32_t *>(base + 0x2074);
-    uint32_t instd = *reinterpret_cast<volatile uint32_t *>(base + 0x206C);
-    uint32_t ipehr = *reinterpret_cast<volatile uint32_t *>(base + 0x2068);
-    uint32_t ecs   = *reinterpret_cast<volatile uint32_t *>(base + 0x2234);
-    uint32_t elst0 = *reinterpret_cast<volatile uint32_t *>(base + 0x2250);
-    uint32_t elst1 = *reinterpret_cast<volatile uint32_t *>(base + 0x2260);
-    uint32_t gts   = *reinterpret_cast<volatile uint32_t *>(base + 0x13805C);
-    uint32_t fwack = *reinterpret_cast<volatile uint32_t *>(base + 0xD84);
 
-    GLKKLOG("ring", "GLKGfx: A10SNAP #%u t=%llu at=%s alive=%u ticks=%u dq=%u sub=%u rinit=%u | RING tail=0x%x head=0x%x start=0x%x ctl=0x%x acthd=0x%x instdone=0x%x ipehr=0x%x | EX ecs=0x%x e0=0x%x e1=0x%x | GTS=0x%x FWack=0x%x",
-            n, (unsigned long long)el, where, gThreadAlive, gThreadTicks,
-            gA6DequeueExecList, gA6SubmitExecList, gA6RingInitBase,
-            tail, head, start, ctl, acthd, instd, ipehr, ecs, elst0, elst1, gts, fwack);
+    GLKKLOG("ring", "GLKGfx: A10B OUT #%u ctl=0x%x tail=0x%x head=0x%x acthd=0x%x sisa=%u",
+            gA10bSamples, ctl, tail, head, acthd, kA10bMaxSamples - gA10bSamples);
+    if (gA10bSamples >= kA10bMaxSamples)
+        GLKKLOG("ring", "GLKGfx: A10B STOP %u sampel - baca MMIO dimatikan", gA10bSamples);
 }
 
 static void glkStatus(const char *where) {
@@ -711,11 +725,17 @@ static void glkStatus(const char *where) {
             gA6InitRingGpuVA, gA6UpdateRingTail, gA6WriteDWord, gA6WriteStamp,
             gA6CommitStamp, gA6SleepForStamp, gA6DequeueExecList,
             gA6PrepareExecList, gA6SubmitExecList);
-    // Tahap A10: SYSLOG A9b DIHAPUS. FAKTA: SYSLOG Lilu = IOLog
-    // (Lilu/Sources/kern_util.cpp: lilu_os_log -> IOLog), jadi jalurnya sama
-    // dengan kprintf dan hanya menggandakan volume log. Penggantinya snapshot
-    // register ring/execlist LIVE tiap 3 dtk (read-only).
-    glkA10RingSnap(gStatCount, el, where);
+    // Tahap A10b: sampling ring TIDAK di sini. glkStatus dipanggil juga dari
+    // ForceWakeMT SEBELUM acquire, jadi register GT bisa dibaca saat GT tidur
+    // (tersangka hang A10 di t<=66 s). Sampel diambil di wrapper ForceWakeMT
+    // setelah orig(en=1) kembali, lewat gA10bFwHold > 0. Di sini hanya cek
+    // kalau sampai t=200 s tidak ada sampel sama sekali, supaya tidak buta.
+    if (!gA10bNoSampleLogged && gA10bSamples == 0 && el >= 200000) {
+        gA10bNoSampleLogged = true;
+        GLKKLOG("ring", "GLKGfx: A10B NOSAMPLE t=%llu fw=%d rinit=%u sub=%u dq=%u (forcewake tidak pernah dipegang / tidak ada sampel)",
+                (unsigned long long)el, (int)gA10bFwHold, gA6RingInitBase,
+                gA6SubmitExecList, gA6DequeueExecList);
+    }
 }
 
 // Tahap N: cache hasil hook driver (count + lastRet) supaya tetap terbaca
@@ -1024,9 +1044,9 @@ void GLKGfx::init() {
            glkPreemptOff ? "present" : "absent",
            glkPreemptOff ? "OFF" : "default/ON");
 
-    // Tahap A10: penanda build. Kalau baris ini tidak muncul, binary lama yang
+    // Tahap A10b: penanda build. Kalau baris ini tidak muncul, binary lama yang
     // terpasang. Tidak bergantung boot-arg apa pun.
-    GLKKLOG("init", "GLKGfx: BUILD A10 observe-only (STAT 1x/3s + A10SNAP ring head/tail/execlist direct MMIO + thr/alive)");
+    GLKKLOG("init", "GLKGfx: BUILD A10B observe-only (A10B ring snap 60/120/180/240/300s, HANYA saat forcewake held)");
 
     // Daftarkan callback load — panic kalau gagal (plugin tidak bisa lanjut)
     lilu.onKextLoadForce(&kextSKL, 1,
@@ -1597,6 +1617,12 @@ uint64_t GLKGfx::wrapForceWakeMT(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     Fn orig = reinterpret_cast<Fn>(orgForceWakeMT);
     uint64_t ret = orig ? orig(a1, a2, a3, a4, a5, a6) : 0;
+
+    // Tahap A10b: pelihara status forcewake. en=1 = GT dibangunkan, en=0 = lepas.
+    // Sampel register ring hanya diambil kalau hold > 0, yaitu saat GT terjaga.
+    if (a2) { if (gA10bFwHold < 64) ++gA10bFwHold; }
+    else    { if (gA10bFwHold > 0)  --gA10bFwHold; }
+    glkA10bRingSnap(a1);
 
     // Tahap A4: kalau #17 KEMBALI, cetak POST + ACK sesudahnya. Kalau baris ini
     // TIDAK muncul di log, berarti #17 benar-benar macet di dalam orig (MT).
